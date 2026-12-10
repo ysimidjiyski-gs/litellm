@@ -74,6 +74,10 @@ class GraySwanGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
         default=None,
         description="Static headers added to every call to Gray Swan's monitor endpoint, e.g. {'x-cygnal-model': '...'} to pick the judge. Names are lowercased, values must be strings, and the authorization, content-type and Gray Swan API key headers cannot be overridden.",
     )
+    ignore_client_params: bool | None = Field(
+        default=False,
+        description="If true, the policy_id, categories, reasoning_mode and metadata a client sends for this guardrail in the request's guardrails extra_body are ignored, and every scan uses the configured values. Set it when clients must not be able to choose the policy their requests are scanned against. Defaults to false, which accepts them.",
+    )
     streaming_buffer_until_moderated: bool | None = Field(
         default=True,
         description="If true (default), streamed responses are withheld until the end-of-stream post_call scan passes. Flagged output then never reaches the client in block mode, and in passthrough mode the client gets the violation message instead. Monitor mode releases flagged output by design. Set false to stream live and scan afterwards.",

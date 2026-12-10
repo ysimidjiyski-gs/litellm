@@ -392,6 +392,15 @@ def _monitor_headers(configured: object) -> Mapping[str, str]:
     )
 
 
+def _config_flag(name: str, configured: object) -> bool:
+    if configured is None or isinstance(configured, bool):
+        return configured is True
+    text: Final = configured.strip().lower() if isinstance(configured, str) else None
+    if text in {"true", "false"}:
+        return text == "true"
+    raise GraySwanGuardrailConfigError(f"Gray Swan Guardrail: {name} must be true or false, got {configured!r}")
+
+
 def _block_status_code(configured: object) -> int:
     try:
         status: Final = 400 if configured is None else int(cast("int | str", configured))  # cast-ok: parsed below
@@ -579,6 +588,7 @@ class GraySwanGuardrail(CustomGuardrail):
         block_message: str | None = None,
         extra_headers: Sequence[str] | None = None,
         monitor_headers: Mapping[str, str] | None = None,
+        ignore_client_params: bool | str | None = False,
         **kwargs: Unpack[_CustomGuardrailOptions],
     ) -> None:
         self.async_handler: _GraySwanMonitorHTTPClient = get_async_httpx_client(
@@ -625,6 +635,7 @@ class GraySwanGuardrail(CustomGuardrail):
             (*DEFAULT_FORWARDED_HEADERS, *(name.lower() for name in extra_headers or ()))
         )
         self.monitor_headers: Mapping[str, str] = _monitor_headers(monitor_headers)
+        self.ignore_client_params = _config_flag("ignore_client_params", ignore_client_params)
 
         # Streaming configuration
         self.streaming_end_of_stream_only = streaming_end_of_stream_only
@@ -709,7 +720,7 @@ class GraySwanGuardrail(CustomGuardrail):
             self._record_scan(request_data, logging_obj, is_output=is_output, outcome="skipped", start_time=start_time)
             return inputs
 
-        dynamic_body: Final = _as_mapping(self.get_guardrail_dynamic_request_body_params(request_data))
+        dynamic_body: Final = self._client_params(request_data)
         invalid_params: Final = _invalid_dynamic_params(dynamic_body, frozenset(self.SUPPORTED_REASONING_MODES))
         if invalid_params:
             raise HTTPException(
@@ -746,6 +757,16 @@ class GraySwanGuardrail(CustomGuardrail):
             inputs=inputs,
             is_output=is_output,
         )
+
+    def _client_params(self, request_data: dict[str, object]) -> Mapping[str, object]:
+        requested: Final = _as_mapping(self.get_guardrail_dynamic_request_body_params(request_data))
+        if not requested or not self.ignore_client_params:
+            return requested
+        verbose_proxy_logger.warning(
+            "Gray Swan Guardrail: ignoring extra_body keys %s sent with the request because ignore_client_params is set",
+            sorted(requested),
+        )
+        return {}
 
     def _request_scan_input(self, inputs: GenericGuardrailAPIInputs) -> _ScanInput:
         structured: Final = tuple(_as_plain_dict(message) for message in inputs.get("structured_messages") or ())

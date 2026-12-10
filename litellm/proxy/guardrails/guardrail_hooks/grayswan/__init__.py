@@ -50,6 +50,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         block_message=_get_config_value(litellm_params, optional_params, "block_message"),
         extra_headers=_get_config_value(litellm_params, optional_params, "extra_headers"),
         monitor_headers=_get_config_value(litellm_params, optional_params, "monitor_headers"),
+        ignore_client_params=_get_config_value(litellm_params, optional_params, "ignore_client_params"),
         event_hook=litellm_params.mode,
         default_on=litellm_params.default_on,
     )

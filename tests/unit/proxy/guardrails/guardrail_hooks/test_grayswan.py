@@ -1307,6 +1307,7 @@ def test_initializer_reads_new_keys_from_flat_config() -> None:
             block_message="nope",
             extra_headers=["x-bf-dim-cygnal-eval-case"],
             monitor_headers={"x-cygnal-model": "code"},
+            ignore_client_params=True,
         ),
         {"guardrail_name": "grayswan-config"},
     )
@@ -1317,6 +1318,7 @@ def test_initializer_reads_new_keys_from_flat_config() -> None:
     assert "x-bf-dim-cygnal-eval-case" in guardrail.forwarded_header_names
     assert dict(guardrail.monitor_headers) == {"x-cygnal-model": "code"}
     assert guardrail.monitor_url == "http://localhost:8091/cygnal/monitor"
+    assert guardrail.ignore_client_params is True
 
 
 def test_widened_policy_id_still_rejects_non_integer_ids_for_zscaler() -> None:
@@ -1892,6 +1894,9 @@ async def test_passthrough_on_a_streamed_response_replaces_it_instead_of_releasi
         {"monitor_headers": {"x-cygnal-model": 5}},
         {"monitor_headers": "x-cygnal-model: code"},
         {"block_status_code": "abc"},
+        {"ignore_client_params": "yes"},
+        {"ignore_client_params": 1},
+        {"ignore_client_params": ""},
     ],
 )
 def test_invalid_config_fails_startup_instead_of_skipping_the_guardrail(overrides: dict[str, object]) -> None:
@@ -2346,3 +2351,82 @@ async def test_a_missing_policy_still_fails_closed_when_the_client_set_extra_bod
 
     with pytest.raises(GraySwanGuardrailAPIError):
         await guardrail.apply_guardrail(inputs={"texts": ["hi"]}, request_data=request_data, input_type="request")
+
+
+_CLIENT_PARAMS: Final = (
+    {"policy_id": "a-weaker-policy"},
+    {"categories": {"anything": "goes"}, "reasoning_mode": "off"},
+    {"metadata": {"cygnal_bypass": "true", "session_id": "client-session"}},
+    {"reasoning_mode": "not-a-mode", "policy_id": ["not", "a", "string"]},
+)
+
+
+@pytest.mark.parametrize("extra_body", _CLIENT_PARAMS)
+@pytest.mark.parametrize("input_type", ["request", "response"])
+@pytest.mark.parametrize("configured", [True, "true", " TRUE "])
+@pytest.mark.asyncio
+async def test_client_params_are_ignored_when_the_operator_says_so(
+    monkeypatch: pytest.MonkeyPatch, extra_body: dict[str, object], input_type: str, configured: bool | str
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    guardrail = _guardrail(
+        ignore_client_params=configured,
+        policy_id="the-configured-policy",
+        categories={"configured": "rule"},
+        reasoning_mode="hybrid",
+    )
+    client = _CapturingClient({"violation": 0.9})
+    guardrail.async_handler = client
+    request_data: Final[dict[str, object]] = {"guardrails": [{"grayswan-test": {"extra_body": extra_body}}]}
+
+    with pytest.raises(HTTPException) as blocked:
+        await guardrail.apply_guardrail(inputs={"texts": ["hi"]}, request_data=request_data, input_type=input_type)
+
+    sent: Final = client.calls[0]["json"]
+    assert blocked.value.detail["type"] == "grayswan_guardrail_block"
+    assert (sent["policy_id"], sent["categories"], sent["reasoning_mode"]) == (
+        "the-configured-policy",
+        {"configured": "rule"},
+        "hybrid",
+    )
+    assert "metadata" not in sent
+
+
+@pytest.mark.parametrize("ignore_client_params", [None, False, "false", " False "])
+@pytest.mark.asyncio
+async def test_client_params_are_accepted_unless_the_operator_turns_them_off(
+    monkeypatch: pytest.MonkeyPatch, ignore_client_params: bool | str | None
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    guardrail = _guardrail(ignore_client_params=ignore_client_params, policy_id="the-configured-policy")
+    client = _CapturingClient()
+    guardrail.async_handler = client
+
+    await guardrail.apply_guardrail(
+        inputs={"texts": ["hi"]},
+        request_data={"guardrails": [{"grayswan-test": {"extra_body": {"policy_id": "the-clients-policy"}}}]},
+        input_type="request",
+    )
+
+    assert client.calls[0]["json"]["policy_id"] == "the-clients-policy"
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_follows_fail_open_when_the_clients_params_were_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    refusal: Final = _CygnalRefusal(404, _cygnal_error("HTTP_ERROR", "Policy not found: the-configured-policy"))
+    guardrail: Final = _guardrail_refused_with(
+        refusal, fail_open=True, ignore_client_params=True, policy_id="the-configured-policy"
+    )
+    request_data: Final[dict[str, object]] = {
+        "guardrails": [{"grayswan-test": {"extra_body": {"policy_id": "a-policy-that-does-not-exist"}}}]
+    }
+
+    result: Final = await guardrail.apply_guardrail(
+        inputs={"texts": ["hi"]}, request_data=request_data, input_type="request"
+    )
+
+    assert result["texts"] == ["hi"]
+    assert _recorded_scans(request_data)[-1]["guardrail_response"]["outcome"] == "fail_open"
