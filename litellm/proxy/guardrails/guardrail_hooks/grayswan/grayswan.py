@@ -75,6 +75,7 @@ _RESERVED_MONITOR_HEADERS: Final = frozenset(
     {"authorization", "content-type", "grayswan-api-key", "x-grayswan-api-key"}
 )
 _SHAPE_REJECTION_STATUSES: Final = frozenset({400, 413, 422})
+_UNAVAILABLE_ERROR_CODES: Final = frozenset({"MISSING_GRAYSWAN_API_KEY", "INVALID_API_KEY", "INVALID_ORGANIZATION"})
 _MEDIA_PART_TYPES: Final = frozenset(
     {"image", "image_url", "input_image", "input_audio", "audio", "input_file", "file", "document", "video_url"}
 )
@@ -134,8 +135,17 @@ class _MonitorFailure:
         return status if isinstance(status, int) else None
 
     @property
+    def error_code(self) -> str | None:
+        code: Final = getattr(self.error, "error_code", None)
+        return code if isinstance(code, str) else None
+
+    @property
+    def guardrail_unavailable(self) -> bool:
+        return self.error_code in _UNAVAILABLE_ERROR_CODES
+
+    @property
     def rejected_shape(self) -> bool:
-        return not self.timed_out and self.status_code in _SHAPE_REJECTION_STATUSES
+        return not self.timed_out and self.status_code in _SHAPE_REJECTION_STATUSES and not self.guardrail_unavailable
 
     def rejected_payload(self, *, client_steered: bool) -> bool:
         status: Final = self.status_code
@@ -440,9 +450,21 @@ class GraySwanGuardrailBlocked(HTTPException):
 class GraySwanGuardrailAPIError(Exception):
     """Raised when the Gray Swan API returns an error."""
 
-    def __init__(self, message: str, status_code: int | None = None) -> None:
+    def __init__(self, message: str, status_code: int | None = None, error_code: str | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.error_code = error_code
+
+
+def _monitor_error_code(exc: Exception) -> str | None:
+    response: Final = getattr(exc, "response", None)
+    if not isinstance(response, httpx.Response):
+        return None
+    try:
+        code: Final = _str_keyed(response.json()).get("error_code")
+    except (ValueError, RuntimeError):
+        return None
+    return code if isinstance(code, str) else None
 
 
 class _MonitorDecisionError(Enum):
@@ -787,6 +809,7 @@ class GraySwanGuardrail(CustomGuardrail):
             self.fail_open_output if is_output else self.fail_open_input
         )
         status_code: Final = failure.status_code
+        error_code: Final = failure.error_code
         self._record_scan(
             request_data,
             logging_obj,
@@ -796,15 +819,18 @@ class GraySwanGuardrail(CustomGuardrail):
             failure=failure,
         )
         verbose_proxy_logger.error(
-            "Gray Swan Guardrail: API request failed%s (timed_out=%s, fail_open=%s): %s",
+            "Gray Swan Guardrail: API request failed%s%s (timed_out=%s, fail_open=%s): %s",
             f" (status_code={status_code})" if status_code else "",
+            f" (error_code={error_code})" if error_code else "",
             failure.timed_out,
             fail_open,
             failure.error,
         )
         if fail_open:
             return inputs
-        raise GraySwanGuardrailAPIError(str(failure.error), status_code=status_code) from failure.error
+        raise GraySwanGuardrailAPIError(
+            str(failure.error), status_code=status_code, error_code=error_code
+        ) from failure.error
 
     def _buffers_streams(self) -> bool:
         from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
@@ -891,6 +917,7 @@ class GraySwanGuardrail(CustomGuardrail):
                 "ipi": verdict.get("ipi"),
                 "mutation": verdict.get("mutation"),
                 "error": None if failure is None else ("timeout" if failure.timed_out else str(failure.error)),
+                "error_code": None if failure is None else failure.error_code,
             },
             request_data=request_data,
             guardrail_status=_OUTCOME_STATUS[outcome],
@@ -1041,7 +1068,9 @@ class GraySwanGuardrail(CustomGuardrail):
             return result
         except Exception as exc:
             status_code: Final = getattr(exc, "status_code", None) or getattr(exc, "exception_status_code", None)
-            raise GraySwanGuardrailAPIError(str(exc), status_code=status_code) from exc
+            raise GraySwanGuardrailAPIError(
+                str(exc), status_code=status_code, error_code=_monitor_error_code(exc)
+            ) from exc
 
     def _process_response_internal(
         self,

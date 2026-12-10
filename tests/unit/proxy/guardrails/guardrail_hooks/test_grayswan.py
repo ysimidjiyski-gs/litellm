@@ -1,7 +1,7 @@
 import contextlib
 import json
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import Mock
@@ -2126,3 +2126,135 @@ async def test_streamed_passthrough_follows_the_buffering_the_stream_hook_will_u
         )
 
     assert isinstance(exc.value, ModifyResponseException) == (raised is ModifyResponseException)
+
+
+def _cygnal_error(error_code: object = None, message: str = "refused") -> bytes:
+    code: Final = {} if error_code is None else {"error_code": error_code}
+    return json.dumps({"error": True, "message": message, "detail": message, **code}).encode()
+
+
+class _CygnalRefusal:
+    """Answers every monitor call with one error reply, over the real HTTP handler."""
+
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self.body = body
+        self.calls = 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.calls += 1
+        return httpx.Response(self.status, content=self.body, headers={"content-type": "application/json"})
+
+
+def _guardrail_refused_with(refusal: _CygnalRefusal, **overrides: object) -> GraySwanGuardrail:
+    guardrail: Final = _guardrail(**overrides)
+    guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(refusal))
+    return guardrail
+
+
+def _conversation_scan(
+    guardrail: GraySwanGuardrail, request_data: dict[str, object], input_type: str
+) -> Awaitable[GenericGuardrailAPIInputs]:
+    return guardrail.apply_guardrail(
+        inputs={"texts": ["summarize my inbox"], "structured_messages": _REQUEST_DATA["messages"]},
+        request_data=request_data,
+        input_type=input_type,
+        logging_obj=_LoggingObj("acompletion"),
+    )
+
+
+_UNAVAILABLE_CODES: Final = ("INVALID_API_KEY", "MISSING_GRAYSWAN_API_KEY", "INVALID_ORGANIZATION")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "input_type", "allowed"),
+    [
+        ({"fail_open": True}, "request", True),
+        ({"fail_open": True}, "response", True),
+        ({"fail_open": False}, "request", False),
+        ({"fail_open": False}, "response", False),
+        ({"fail_open_input": False, "fail_open_output": True}, "request", False),
+        ({"fail_open_input": False, "fail_open_output": True}, "response", True),
+    ],
+)
+@pytest.mark.parametrize("error_code", _UNAVAILABLE_CODES)
+@pytest.mark.parametrize("status", [400, 413, 422])
+@pytest.mark.asyncio
+async def test_a_key_or_account_refusal_is_an_unavailable_guardrail_and_follows_fail_open(
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+    error_code: str,
+    overrides: dict[str, object],
+    input_type: str,
+    allowed: bool,
+) -> None:
+    refusal: Final = _CygnalRefusal(status, _cygnal_error(error_code))
+    guardrail: Final = _guardrail_refused_with(refusal, **overrides)
+    request_data: Final[dict[str, object]] = {**_REQUEST_DATA, "litellm_logging_obj": _LoggingObj("acompletion")}
+
+    with caplog.at_level("ERROR", logger="LiteLLM Proxy"):
+        if allowed:
+            assert (await _conversation_scan(guardrail, request_data, input_type))["texts"] == ["summarize my inbox"]
+        else:
+            with pytest.raises(GraySwanGuardrailAPIError) as error:
+                await _conversation_scan(guardrail, request_data, input_type)
+            assert (error.value.status_code, error.value.error_code) == (status, error_code)
+
+    recorded: Final = _recorded_scans(request_data)[-1]["guardrail_response"]
+    assert (recorded["outcome"], recorded["error_code"]) == ("fail_open" if allowed else "fail_closed", error_code)
+    assert refusal.calls == 1
+    assert f"error_code={error_code}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _cygnal_error("CONTENT_VALIDATION_ERROR"),
+        _cygnal_error("VALIDATION_ERROR"),
+        _cygnal_error("HTTP_ERROR"),
+        _cygnal_error("A_CODE_THIS_HOOK_DOES_NOT_KNOW"),
+        _cygnal_error("invalid_api_key"),
+        _cygnal_error(None),
+        _cygnal_error(7),
+        _cygnal_error(["INVALID_API_KEY"]),
+        b'{"detail": {"error_code": "INVALID_API_KEY"}}',
+        b'["INVALID_API_KEY"]',
+        b'"INVALID_API_KEY"',
+        b"<html>INVALID_API_KEY</html>",
+        b"",
+        pytest.param(b'{"details":' * 100_000 + b"1" + b"}" * 100_000, id="body-nested-too-deep-to-parse"),
+    ],
+)
+@pytest.mark.parametrize("status", [400, 413, 422])
+@pytest.mark.parametrize("input_type", ["request", "response"])
+@pytest.mark.asyncio
+async def test_a_payload_or_unrecognised_refusal_fails_closed_after_the_text_rescan_even_with_fail_open(
+    body: bytes, status: int, input_type: str
+) -> None:
+    refusal: Final = _CygnalRefusal(status, body)
+    guardrail: Final = _guardrail_refused_with(refusal, fail_open=True)
+    request_data: Final[dict[str, object]] = {**_REQUEST_DATA, "litellm_logging_obj": _LoggingObj("acompletion")}
+
+    with pytest.raises(GraySwanGuardrailAPIError):
+        await _conversation_scan(guardrail, request_data, input_type)
+
+    assert refusal.calls == 2
+    assert _recorded_scans(request_data)[-1]["guardrail_response"]["outcome"] == "fail_closed"
+
+
+@pytest.mark.parametrize("extra_body", [{"policy_id": "a-policy-the-client-named"}, {"metadata": {"a": "b"}}])
+@pytest.mark.parametrize("error_code", _UNAVAILABLE_CODES)
+@pytest.mark.parametrize("status", [400, 401, 403, 422])
+@pytest.mark.asyncio
+async def test_a_key_or_account_refusal_still_fails_closed_when_the_client_set_extra_body(
+    monkeypatch: pytest.MonkeyPatch, status: int, error_code: str, extra_body: dict[str, object]
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    refusal: Final = _CygnalRefusal(status, _cygnal_error(error_code))
+    guardrail: Final = _guardrail_refused_with(refusal, fail_open=True)
+    request_data: Final[dict[str, object]] = {"guardrails": [{"grayswan-test": {"extra_body": extra_body}}]}
+
+    with pytest.raises(GraySwanGuardrailAPIError):
+        await guardrail.apply_guardrail(inputs={"texts": ["hi"]}, request_data=request_data, input_type="request")
+
+    assert _recorded_scans(request_data)[-1]["guardrail_response"]["outcome"] == "fail_closed"
