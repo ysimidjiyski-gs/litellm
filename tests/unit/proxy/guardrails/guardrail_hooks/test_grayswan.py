@@ -1084,6 +1084,18 @@ def test_forwards_allowlisted_headers_into_metadata_and_never_credentials() -> N
     assert "sk-secret" not in str(payload)
 
 
+@pytest.mark.parametrize(("extra_headers", "forwarded"), [(None, False), (["X-Cygnal-Defer-Judgment"], True)])
+def test_the_defer_judgment_header_is_forwarded_only_when_the_operator_lists_it(
+    extra_headers: list[str] | None, forwarded: bool
+) -> None:
+    guardrail = _guardrail(extra_headers=extra_headers)
+    request_data = {"proxy_server_request": {"headers": {"X-Cygnal-Defer-Judgment": "true"}}}
+
+    payload = guardrail._prepare_payload([{"role": "user", "content": "hi"}], {}, request_data)
+
+    assert payload.get("metadata") == ({"headers": {"x-cygnal-defer-judgment": "true"}} if forwarded else None)
+
+
 def test_codex_session_header_sets_session_id_and_dynamic_metadata_wins() -> None:
     guardrail = _guardrail()
     request_data = {"proxy_server_request": {"headers": {"session-id": "codex-session", "thread-id": "thread-1"}}}
