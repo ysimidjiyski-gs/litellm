@@ -96,6 +96,17 @@ _FORWARDED_LITELLM_METADATA_FIELDS: Final = (
 _OPERATOR_ONLY_METADATA_KEYS: Final = frozenset(
     {"headers", "cygnal_bypass", "gs_second_opinion_source_activity_id", "gs_request_type", "analysis_run_id"}
 )
+_REPLY_CALL_TYPES: Final = frozenset(
+    {
+        CallTypes.completion.value,
+        CallTypes.acompletion.value,
+        CallTypes.text_completion.value,
+        CallTypes.atext_completion.value,
+        CallTypes.anthropic_messages.value,
+        CallTypes.responses.value,
+        CallTypes.aresponses.value,
+    }
+)
 _CHAT_ROLES: Final = frozenset({"system", "developer", "user", "assistant", "tool", "function"})
 
 ScanOutcome: TypeAlias = Literal["allow", "flagged", "block", "passthrough", "skipped", "fail_open", "fail_closed"]
@@ -472,6 +483,19 @@ def _request_route(request_data: Mapping[str, object]) -> str | None:
     return route if isinstance(route, str) else None
 
 
+def _call_type(request_data: Mapping[str, object], logging_obj: Optional["LiteLLMLoggingObj"]) -> str | None:
+    from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+
+    request_route: Final = _request_route(request_data)
+    route_call_types: Final = get_call_types_for_route(request_route) if request_route is not None else None
+    call_type: Final = (
+        (route_call_types[0].value if route_call_types else None)
+        or (logging_obj.call_type if logging_obj is not None else None)
+        or getattr(request_data.get("litellm_logging_obj"), "call_type", None)
+    )
+    return call_type if isinstance(call_type, str) else None
+
+
 class GraySwanGuardrailMissingSecrets(Exception):
     """Raised when the Gray Swan API key is missing."""
 
@@ -774,6 +798,7 @@ class GraySwanGuardrail(CustomGuardrail):
             request_data=request_data,
             inputs=inputs,
             is_output=is_output,
+            logging_obj=logging_obj,
         )
 
     def _client_params(self, request_data: dict[str, object]) -> Mapping[str, object]:
@@ -1144,6 +1169,7 @@ class GraySwanGuardrail(CustomGuardrail):
         request_data: dict[str, object],
         inputs: GenericGuardrailAPIInputs,
         is_output: bool,
+        logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> GenericGuardrailAPIInputs:
         """
         Process GraySwan API response and handle violations.
@@ -1153,12 +1179,14 @@ class GraySwanGuardrail(CustomGuardrail):
             request_data: Original request data
             inputs: The inputs being scanned
             is_output: True if scanning model output, False for input
+            logging_obj: Logging object of the request, used to resolve its call type
 
         Returns:
             GenericGuardrailAPIInputs - possibly modified with violation message
 
         Raises:
             HTTPException: If content is blocked (block mode)
+            ModifyResponseException: If the violation message replaces the reply (passthrough mode)
         """
         violation_score: Final = _reported_score(response_json)
         violated_rules: Final = response_json.get("violated_rule_descriptions", [])
@@ -1202,17 +1230,18 @@ class GraySwanGuardrail(CustomGuardrail):
                 "Gray Swan Guardrail: Passthrough mode - replacing content with violation message"
             )
 
-            if is_output and request_data.get("stream") is True and not self._buffers_streams():
+            streamed: Final = request_data.get("stream") is True
+            if is_output and streamed and not self._buffers_streams():
                 raise self._block_exception(response_json, violated_rules, is_output=is_output)
-            if not is_output or request_data.get("stream") is True:
+            if not is_output or streamed or _call_type(request_data, logging_obj) in _REPLY_CALL_TYPES:
                 self.raise_passthrough_exception(
                     violation_message=violation_message,
                     request_data=request_data,
                     detection_info=detection_info,
                 )
-
-            # For post-call (response), replace texts and let unified system apply them
-            inputs["texts"] = [violation_message]
+            if inputs.get("tool_calls"):
+                raise self._block_exception(response_json, violated_rules, is_output=is_output)
+            inputs["texts"] = [violation_message for _ in inputs.get("texts", [])]
             return inputs
 
         return inputs
@@ -1300,17 +1329,10 @@ class GraySwanGuardrail(CustomGuardrail):
         Returns the scoped context messages plus the request's tool definitions in
         OpenAI chat shape, or ``((), None)`` when the request surface cannot be resolved.
         """
-        from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
         from litellm.llms import load_guardrail_translation_mappings
 
-        request_route: Final = _request_route(request_data)
-        route_call_types: Final = get_call_types_for_route(request_route) if request_route is not None else None
-        call_type: Final = (
-            (route_call_types[0].value if route_call_types else None)
-            or (logging_obj.call_type if logging_obj is not None else None)
-            or getattr(request_data.get("litellm_logging_obj"), "call_type", None)
-        )
-        if not isinstance(call_type, str):
+        call_type: Final = _call_type(request_data, logging_obj)
+        if call_type is None:
             return (), None
         try:
             mapped: Final = CallTypes(call_type)

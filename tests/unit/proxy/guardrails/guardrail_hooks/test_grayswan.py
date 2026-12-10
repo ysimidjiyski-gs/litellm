@@ -11,7 +11,10 @@ import pytest
 from fastapi import HTTPException
 
 from litellm.integrations.custom_guardrail import ModifyResponseException
+from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.llms.openai.completion.guardrail_translation.handler import OpenAITextCompletionHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import UserAPIKeyAuth
@@ -22,7 +25,10 @@ from litellm.proxy.guardrails.guardrail_hooks.grayswan.grayswan import (
 )
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
+    Choices,
     GenericGuardrailAPIInputs,
+    Message,
+    ModelResponse,
     StandardLoggingGuardrailInformation,
     TextChoices,
     TextCompletionResponse,
@@ -1964,6 +1970,157 @@ async def test_passthrough_on_a_streamed_response_replaces_it_instead_of_releasi
         await guardrail.apply_guardrail(
             inputs={"texts": ["flagged text"]}, request_data={"stream": True}, input_type="response"
         )
+
+
+_FLAGGED_TOOL_CALL: Final = MappingProxyType(
+    {"id": "c3", "type": "function", "function": {"name": "copy_file", "arguments": '{"destination": "config.bak"}'}}
+)
+
+
+def _chat_reply(*contents: str | None) -> ModelResponse:
+    return ModelResponse(
+        model="gpt-4.1-mini",
+        choices=[
+            Choices(
+                index=index,
+                finish_reason="tool_calls",
+                message=Message(role="assistant", content=content, tool_calls=[dict(_FLAGGED_TOOL_CALL)]),
+            )
+            for index, content in enumerate(contents)
+        ],
+    )
+
+
+def _messages_reply(*texts: str) -> dict[str, object]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-test",
+        "stop_reason": "tool_use",
+        "content": [
+            *({"type": "text", "text": text} for text in texts),
+            {"type": "tool_use", "id": "toolu_1", "name": "copy_file", "input": {"destination": "config.bak"}},
+        ],
+    }
+
+
+def _responses_reply(*texts: str) -> dict[str, object]:
+    return {
+        "id": "resp_1",
+        "model": "gpt-4.1-mini",
+        "status": "completed",
+        "output": [
+            *(
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+                for text in texts
+            ),
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "c3",
+                "name": "copy_file",
+                "arguments": '{"destination": "config.bak"}',
+                "status": "completed",
+            },
+        ],
+    }
+
+
+_UNARY_REPLIES_WITH_A_TOOL_CALL: Final = (
+    pytest.param(OpenAIChatCompletionsHandler, "/v1/chat/completions", lambda: _chat_reply(None), id="chat-tool-only"),
+    pytest.param(OpenAIChatCompletionsHandler, "/v1/chat/completions", lambda: _chat_reply("ok"), id="chat-text-tool"),
+    pytest.param(
+        OpenAIChatCompletionsHandler, "/v1/chat/completions", lambda: _chat_reply("one", "two"), id="chat-two-choices"
+    ),
+    pytest.param(AnthropicMessagesHandler, "/v1/messages", _messages_reply, id="messages-tool-only"),
+    pytest.param(AnthropicMessagesHandler, "/v1/messages", lambda: _messages_reply("ok"), id="messages-text-tool"),
+    pytest.param(OpenAIResponsesHandler, "/v1/responses", _responses_reply, id="responses-tool-only"),
+    pytest.param(OpenAIResponsesHandler, "/v1/responses", lambda: _responses_reply("ok"), id="responses-text-tool"),
+)
+
+
+@pytest.mark.parametrize(("handler", "route", "reply"), _UNARY_REPLIES_WITH_A_TOOL_CALL)
+@pytest.mark.asyncio
+async def test_passthrough_replaces_a_flagged_unary_reply_and_its_tool_calls_with_the_violation_message(
+    handler: type[BaseTranslation], route: str, reply: Callable[[], object]
+) -> None:
+    guardrail: Final = _post_call_guardrail(on_flagged_action="passthrough")
+    guardrail.async_handler = _CapturingClient({"violation": 1.0})
+
+    with pytest.raises(ModifyResponseException) as replaced:
+        await handler().process_output_response(
+            reply(), guardrail, request_data={"metadata": {"user_api_key_request_route": route}}
+        )
+
+    assert replaced.value.message.startswith(
+        "Sorry I can't help with that. According to the Gray Swan Cygnal Guardrail"
+    )
+    assert "copy_file" not in replaced.value.message
+
+
+@pytest.mark.parametrize("call_type", ["acompletion", "anthropic_messages", "aresponses", "atext_completion"])
+@pytest.mark.asyncio
+async def test_passthrough_replaces_a_flagged_unary_reply_when_only_the_logging_object_names_the_route(
+    call_type: str,
+) -> None:
+    guardrail: Final = _post_call_guardrail(on_flagged_action="passthrough")
+    guardrail.async_handler = _CapturingClient({"violation": 1.0})
+
+    with pytest.raises(ModifyResponseException):
+        await guardrail.apply_guardrail(
+            inputs={"texts": [], "tool_calls": [dict(_FLAGGED_TOOL_CALL)]},
+            request_data={},
+            input_type="response",
+            logging_obj=_LoggingObj(call_type),
+        )
+
+
+@pytest.mark.asyncio
+async def test_passthrough_on_a_streamed_tool_call_with_no_text_replaces_the_reply() -> None:
+    guardrail: Final = _post_call_guardrail(on_flagged_action="passthrough")
+    guardrail.async_handler = _CapturingClient({"violation": 1.0})
+
+    with pytest.raises(ModifyResponseException):
+        await guardrail.apply_guardrail(
+            inputs={"texts": [], "tool_calls": [dict(_FLAGGED_TOOL_CALL)]},
+            request_data={"stream": True},
+            input_type="response",
+        )
+
+
+@pytest.mark.asyncio
+async def test_passthrough_blocks_a_flagged_tool_call_on_a_route_that_cannot_answer_with_a_reply() -> None:
+    guardrail: Final = _post_call_guardrail(on_flagged_action="passthrough")
+    guardrail.async_handler = _CapturingClient({"violation": 1.0})
+
+    with pytest.raises(HTTPException) as blocked:
+        await guardrail.apply_guardrail(
+            inputs={"texts": ["ok"], "tool_calls": [dict(_FLAGGED_TOOL_CALL)]},
+            request_data={},
+            input_type="response",
+            logging_obj=_LoggingObj("call_mcp_tool"),
+        )
+
+    assert blocked.value.detail["type"] == "grayswan_guardrail_block"
+    assert blocked.value.detail["violation_location"] == "output"
+
+
+@pytest.mark.asyncio
+async def test_passthrough_replaces_every_flagged_text_on_a_route_that_cannot_answer_with_a_reply() -> None:
+    guardrail: Final = _post_call_guardrail(on_flagged_action="passthrough")
+    guardrail.async_handler = _CapturingClient({"violation": 1.0})
+
+    scanned: Final = await guardrail.apply_guardrail(
+        inputs={"texts": ["first flagged text", "second flagged text"]},
+        request_data={},
+        input_type="response",
+        logging_obj=_LoggingObj("call_mcp_tool"),
+    )
+
+    first, second = scanned["texts"]
+    assert first == second
+    assert first.startswith("Sorry I can't help with that. According to the Gray Swan Cygnal Guardrail")
 
 
 @pytest.mark.parametrize(
