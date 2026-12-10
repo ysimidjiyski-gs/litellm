@@ -76,7 +76,7 @@ class GraySwanGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
     )
     ignore_client_params: bool | None = Field(
         default=False,
-        description="If true, the policy_id, categories, reasoning_mode and metadata a client sends for this guardrail in the request's guardrails extra_body are ignored, and every scan uses the configured values. Set it when clients must not be able to choose the policy their requests are scanned against. Defaults to false, which accepts them.",
+        description="If true, the policy_id, categories, reasoning_mode and metadata a client sends for this guardrail in the request's guardrails extra_body are ignored, and every scan uses the configured values. Set it when clients must not be able to choose the policy their requests are scanned against. Defaults to false, which accepts them. Whatever this is set to, a client can never set the metadata keys that change whether or how Cygnal judges a request (cygnal_bypass, headers, gs_second_opinion_source_activity_id, gs_request_type and analysis_run_id), and client metadata never replaces the session_id taken from a forwarded session header.",
     )
     streaming_buffer_until_moderated: bool | None = Field(
         default=True,

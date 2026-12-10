@@ -93,6 +93,9 @@ _FORWARDED_LITELLM_METADATA_FIELDS: Final = (
     "user_api_key_end_user_id",
     "user_api_key_request_route",
 )
+_OPERATOR_ONLY_METADATA_KEYS: Final = frozenset(
+    {"headers", "cygnal_bypass", "gs_second_opinion_source_activity_id", "gs_request_type", "analysis_run_id"}
+)
 _CHAT_ROLES: Final = frozenset({"system", "developer", "user", "assistant", "tool", "function"})
 
 ScanOutcome: TypeAlias = Literal["allow", "flagged", "block", "passthrough", "skipped", "fail_open", "fail_closed"]
@@ -436,6 +439,21 @@ def _chat_shape_tools(handler_cls: type["BaseTranslation"], raw_tools: Sequence[
         )
         return tuple(chain.from_iterable(form.chat_tools for form in forms))
     return tuple(raw_tools)
+
+
+def _is_operator_only_metadata_key(key: object) -> bool:
+    return str(key).strip().lower() in _OPERATOR_ONLY_METADATA_KEYS
+
+
+def _client_metadata(dynamic_metadata: object) -> Mapping[str, object]:
+    requested: Final = _as_mapping(dynamic_metadata)
+    refused: Final = sorted(str(key) for key in requested if _is_operator_only_metadata_key(key))
+    if refused:
+        verbose_proxy_logger.warning(
+            "Gray Swan Guardrail: dropping metadata keys %s sent with the request because a client may not set them",
+            refused,
+        )
+    return {key: value for key, value in requested.items() if not _is_operator_only_metadata_key(key)}
 
 
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
@@ -1247,9 +1265,9 @@ class GraySwanGuardrail(CustomGuardrail):
         headers: Final = self._extract_inbound_headers(request_data, logging_obj) or {}
         session_id: Final = next((headers[name] for name in SESSION_ID_HEADERS if headers.get(name)), None)
         return {
+            **_client_metadata(dynamic_metadata),
             **({"headers": headers} if headers else {}),
             **({"session_id": session_id} if session_id else {}),
-            **_as_mapping(dynamic_metadata),
         }
 
     def _forwarded_litellm_metadata(

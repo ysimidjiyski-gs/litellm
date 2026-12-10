@@ -1096,15 +1096,12 @@ def test_the_defer_judgment_header_is_forwarded_only_when_the_operator_lists_it(
     assert payload.get("metadata") == ({"headers": {"x-cygnal-defer-judgment": "true"}} if forwarded else None)
 
 
-def test_codex_session_header_sets_session_id_and_dynamic_metadata_wins() -> None:
+def test_codex_session_header_sets_session_id_and_client_metadata_cannot_replace_it() -> None:
     guardrail = _guardrail()
     request_data = {"proxy_server_request": {"headers": {"session-id": "codex-session", "thread-id": "thread-1"}}}
 
     payload = guardrail._prepare_payload(
-        [{"role": "user", "content": "hi"}], {"metadata": {"trace_id": "t-1"}}, request_data
-    )
-    overridden = guardrail._prepare_payload(
-        [{"role": "user", "content": "hi"}], {"metadata": {"session_id": "explicit"}}, request_data
+        [{"role": "user", "content": "hi"}], {"metadata": {"trace_id": "t-1", "session_id": "explicit"}}, request_data
     )
 
     assert payload["metadata"] == {
@@ -1112,7 +1109,76 @@ def test_codex_session_header_sets_session_id_and_dynamic_metadata_wins() -> Non
         "session_id": "codex-session",
         "trace_id": "t-1",
     }
-    assert overridden["metadata"]["session_id"] == "explicit"
+
+
+def test_client_metadata_names_the_session_when_no_session_header_does() -> None:
+    payload = _guardrail()._prepare_payload(
+        [{"role": "user", "content": "hi"}], {"metadata": {"session_id": "explicit"}}, {}
+    )
+
+    assert payload["metadata"] == {"session_id": "explicit"}
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "cygnal_bypass",
+        " Cygnal_Bypass ",
+        "gs_second_opinion_source_activity_id",
+        "gs_request_type",
+        "analysis_run_id",
+        "headers",
+        "Headers",
+    ],
+)
+def test_client_metadata_never_carries_a_key_that_changes_how_cygnal_judges(key: str) -> None:
+    payload = _guardrail()._prepare_payload(
+        [{"role": "user", "content": "hi"}], {"metadata": {key: "true", "trace_id": "t-1"}}, {}
+    )
+
+    assert payload["metadata"] == {"trace_id": "t-1"}
+
+
+def test_a_request_whose_only_client_metadata_is_refused_sends_no_metadata() -> None:
+    payload = _guardrail()._prepare_payload(
+        [{"role": "user", "content": "hi"}],
+        {"metadata": {"cygnal_bypass": "true", "headers": {"x-cygnal-defer-judgment": "true"}}},
+        {},
+    )
+
+    assert "metadata" not in payload
+
+
+def test_client_metadata_headers_never_replace_or_extend_the_forwarded_headers() -> None:
+    guardrail = _guardrail()
+    request_data = {"proxy_server_request": {"headers": {"thread-id": "thread-1", "X-Cygnal-Defer-Judgment": "false"}}}
+    client_headers = {"x-cygnal-defer-judgment": "true", "shade-scan-id": "0123456789abcdef01234567", "x-bf-vk": "vk"}
+
+    payload = guardrail._prepare_payload(
+        [{"role": "user", "content": "hi"}], {"metadata": {"headers": client_headers}}, request_data
+    )
+
+    assert payload["metadata"] == {"headers": {"thread-id": "thread-1"}}
+
+
+@pytest.mark.parametrize("ignore_client_params", [False, True])
+@pytest.mark.parametrize("input_type", ["request", "response"])
+@pytest.mark.asyncio
+async def test_a_client_can_never_ask_cygnal_to_bypass_the_scan(
+    monkeypatch: pytest.MonkeyPatch, ignore_client_params: bool, input_type: str
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    guardrail = _guardrail(ignore_client_params=ignore_client_params)
+    client = _CapturingClient({"violation": 0.9})
+    guardrail.async_handler = client
+    extra_body: Final = {"metadata": {"cygnal_bypass": "true", "headers": {"x-cygnal-defer-judgment": "true"}}}
+    request_data: Final[dict[str, object]] = {"guardrails": [{"grayswan-test": {"extra_body": extra_body}}]}
+
+    with pytest.raises(HTTPException) as blocked:
+        await guardrail.apply_guardrail(inputs={"texts": ["hi"]}, request_data=request_data, input_type=input_type)
+
+    assert blocked.value.detail["type"] == "grayswan_guardrail_block"
+    assert "metadata" not in client.calls[0]["json"]
 
 
 def test_litellm_metadata_forwards_identity_only() -> None:
