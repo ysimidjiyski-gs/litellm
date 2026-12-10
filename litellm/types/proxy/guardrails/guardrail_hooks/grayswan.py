@@ -13,8 +13,8 @@ class GraySwanGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
     """Optional parameters for the Gray Swan guardrail."""
 
     on_flagged_action: str | None = Field(
-        default="passthrough",
-        description="Action when a violation is detected: 'block' rejects the call (400 error), 'monitor' logs only, 'passthrough' replaces response content with violation message (200 status).",
+        default="monitor",
+        description="Action when a violation is detected: 'monitor' (default) logs only, 'block' rejects the call (400 error), 'passthrough' replaces response content with violation message (200 status).",
     )
     violation_threshold: float | None = Field(
         default=0.5,

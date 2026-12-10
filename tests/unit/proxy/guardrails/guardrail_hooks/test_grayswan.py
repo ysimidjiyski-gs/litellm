@@ -1026,6 +1026,20 @@ def test_flat_policy_id_accepts_string_ids_and_is_always_sent_as_a_string(
     assert guardrail._prepare_payload([{"role": "user", "content": "hi"}], {}, {})["policy_id"] == sent
 
 
+def test_default_flagged_action_is_monitor_from_config_and_in_the_config_model() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.grayswan import initialize_guardrail
+    from litellm.types.guardrails import LitellmParams
+    from litellm.types.proxy.guardrails.guardrail_hooks.grayswan import GraySwanGuardrailConfigModelOptionalParams
+
+    from_config = initialize_guardrail(
+        LitellmParams(guardrail="grayswan", mode="pre_call", api_key="test-key"), {"guardrail_name": "grayswan-default"}
+    )
+
+    assert from_config.on_flagged_action == "monitor"
+    assert GraySwanGuardrail(api_key="test-key").on_flagged_action == "monitor"
+    assert GraySwanGuardrailConfigModelOptionalParams().on_flagged_action == "monitor"
+
+
 def test_default_block_keeps_legacy_status_and_message() -> None:
     guardrail = _guardrail()
 
