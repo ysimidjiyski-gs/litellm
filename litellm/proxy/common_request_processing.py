@@ -3558,6 +3558,14 @@ class ProxyBaseLLMRequestProcessing:
         }
 
     @staticmethod
+    def passthrough_block_headers(
+        block: ModifyResponseException, user_api_key_dict: UserAPIKeyAuth
+    ) -> dict[str, str]:  # mutable-ok: matches get_custom_headers, callers merge it into response headers
+        return ProxyBaseLLMRequestProcessing.get_custom_headers(
+            user_api_key_dict=user_api_key_dict, request_data=block.request_data
+        )
+
+    @staticmethod
     async def build_litellm_proxy_success_headers_from_llm_response(
         *,
         response: object,
