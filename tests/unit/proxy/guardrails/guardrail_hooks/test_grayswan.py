@@ -905,7 +905,7 @@ async def test_block_uses_configured_status_and_message_and_is_a_guardrail_inter
             "ipi": True,
             "mutation": False,
             "violated_rule_descriptions": ["rule"],
-            "block_message": "Cygnal says no",
+            "block_message": None,
             "activity_id": "act-1",
         }
     )
@@ -922,11 +922,78 @@ async def test_block_uses_configured_status_and_message_and_is_a_guardrail_inter
         "violated_rules": ["rule"],
         "mutation": False,
         "ipi": True,
-        "block_message": "Cygnal says no",
+        "block_message": None,
         "activity_id": "act-1",
     }
     assert is_guardrail_intervention(exc.value)
     assert exc.value.code == "grayswan_guardrail_block"
+
+
+_NAMED_RULE: Final = {"rule": 6, "name": " Illegal Activities ", "description": "No crimes"}
+
+
+@pytest.mark.parametrize(
+    ("verdict", "overrides", "message"),
+    [
+        ({"block_message": " Policy says no "}, {}, "Policy says no"),
+        ({"block_message": "Policy says no"}, {"block_message": "Not allowed here"}, "Policy says no"),
+        (
+            {"block_message": "Policy says no", "violated_rule_descriptions": [_NAMED_RULE]},
+            {},
+            "Policy says no",
+        ),
+        ({"block_message": "  "}, {"block_message": "Not allowed here"}, "Not allowed here"),
+        ({"block_message": 7}, {}, "Blocked by Gray Swan Guardrail"),
+        (
+            {"violated_rule_descriptions": [_NAMED_RULE]},
+            {"block_message": "Not allowed here"},
+            "Not allowed here",
+        ),
+        (
+            {"block_message": None, "violated_rule_descriptions": [_NAMED_RULE, {"rule": 2}, {"name": ""}, "x"]},
+            {},
+            "Blocked by Gray Swan Guardrail: Illegal Activities, Rule 2",
+        ),
+        ({"violated_rules": [3, 5]}, {}, "Blocked by Gray Swan Guardrail: Rule 3, Rule 5"),
+        ({"violated_rules": [], "violated_rule_descriptions": []}, {}, "Blocked by Gray Swan Guardrail"),
+    ],
+)
+@pytest.mark.parametrize("input_type", ["request", "response"])
+@pytest.mark.asyncio
+async def test_block_error_is_the_policy_message_then_the_configured_one_then_the_rule_names(
+    verdict: dict[str, object],
+    overrides: dict[str, object],
+    message: str,
+    input_type: Literal["request", "response"],
+) -> None:
+    guardrail = _guardrail(**overrides)
+    guardrail.async_handler = _CapturingClient({"violation": 0.9, "activity_id": "act-1", **verdict})
+    request_data: Final[dict[str, object]] = {}
+
+    with pytest.raises(HTTPException) as exc:
+        await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data=request_data, input_type=input_type)
+
+    assert exc.value.detail["error"] == message
+    assert exc.value.detail["type"] == "grayswan_guardrail_block"
+    assert exc.value.detail["violation_location"] == ("output" if input_type == "response" else "input")
+    assert exc.value.detail["block_message"] == verdict.get("block_message")
+    assert exc.value.detail["activity_id"] == "act-1"
+    assert (
+        request_data["metadata"]["standard_logging_guardrail_information"][-1]["guardrail_response"]["activity_id"]
+        == "act-1"
+    )
+
+
+@pytest.mark.parametrize("action", ["monitor", "passthrough"])
+@pytest.mark.parametrize("violation", [0.0, 0.9])
+@pytest.mark.asyncio
+async def test_the_policy_block_message_is_only_surfaced_by_a_block(action: str, violation: float) -> None:
+    guardrail = _guardrail(on_flagged_action=action, event_hook=GuardrailEventHooks.post_call)
+    guardrail.async_handler = _CapturingClient({"violation": violation, "block_message": "Policy says no"})
+
+    result = await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data={}, input_type="response")
+
+    assert "Policy says no" not in "".join(result["texts"])
 
 
 def test_block_status_outside_intervention_statuses_fails_startup_instead_of_skipping_the_guardrail() -> None:

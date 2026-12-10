@@ -64,7 +64,7 @@ class GraySwanGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
     )
     block_message: str | None = Field(
         default=None,
-        description="Message in the block response's detail.error. Defaults to 'Blocked by Gray Swan Guardrail'. detail.type is always 'grayswan_guardrail_block', and Gray Swan's own message is returned in detail.block_message.",
+        description="Message in the block response's detail.error when the Gray Swan policy has no block message of its own. A block message set on the policy, or on the violated rule, takes precedence and is also returned in detail.block_message. When this is unset the message is 'Blocked by Gray Swan Guardrail' followed by the violated rule names. detail.type is always 'grayswan_guardrail_block'.",
     )
     extra_headers: list[str] | None = Field(
         default=None,

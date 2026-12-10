@@ -469,6 +469,26 @@ def _reported_score(response_json: _GraySwanMonitorResponse) -> float:
     return float(min(score, 1.0)) if isinstance(score, (int, float)) and score > 0 else 0.0
 
 
+def _rule_name(description: object) -> str | None:
+    fields: Final = _as_mapping(description)
+    name: Final = fields.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    number: Final = fields.get("rule")
+    return f"Rule {number}" if isinstance(number, int) and not isinstance(number, bool) and number else None
+
+
+def _violated_rule_names(response_json: _GraySwanMonitorResponse) -> tuple[str, ...]:
+    described: Final = tuple(
+        name for name in map(_rule_name, _as_items(response_json.get("violated_rule_descriptions"))) if name
+    )
+    return described or tuple(
+        f"Rule {rule}"
+        for rule in _as_items(response_json.get("violated_rules"))
+        if isinstance(rule, (int, str)) and not isinstance(rule, bool)
+    )
+
+
 class GraySwanGuardrail(CustomGuardrail):
     """
     Guardrail that calls Gray Swan's Cygnal monitoring endpoint.
@@ -816,6 +836,15 @@ class GraySwanGuardrail(CustomGuardrail):
             return score
         return None
 
+    def _block_error_message(self, response_json: _GraySwanMonitorResponse) -> str:
+        policy_message: Final = response_json.get("block_message")
+        if isinstance(policy_message, str) and policy_message.strip():
+            return policy_message.strip()
+        rule_names: Final = _violated_rule_names(response_json)
+        if self.block_message != GRAYSWAN_BLOCK_ERROR_MSG or not rule_names:
+            return self.block_message
+        return f"{self.block_message}: {', '.join(rule_names)}"
+
     def _block_exception(
         self,
         response_json: _GraySwanMonitorResponse,
@@ -825,7 +854,7 @@ class GraySwanGuardrail(CustomGuardrail):
         return GraySwanGuardrailBlocked(
             status_code=self.block_status_code,
             detail={
-                "error": self.block_message,
+                "error": self._block_error_message(response_json),
                 "type": GRAYSWAN_BLOCK_TYPE,
                 "violation_location": "output" if is_output else "input",
                 "violation": _reported_score(response_json),
