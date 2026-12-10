@@ -34,7 +34,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
-from litellm.proxy.common_utils.callback_utils import add_guardrail_scan_id
+from litellm.proxy.common_utils.callback_utils import GUARDRAIL_SCAN_METADATA_METADATA_KEY, add_guardrail_scan_id
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, GuardrailStatus
 
@@ -125,6 +125,9 @@ _OUTCOME_STATUS: Final[Mapping[ScanOutcome, GuardrailStatus]] = MappingProxyType
 _FLAGGED_OUTCOME: Final[Mapping[str, ScanOutcome]] = MappingProxyType(
     {"block": "block", "passthrough": "passthrough", "monitor": "flagged"}
 )
+_INTERVENING_OUTCOMES: Final = frozenset({"block", "passthrough"})
+_METADATA_BUCKETS: Final = ("metadata", "litellm_metadata")
+PassthroughDelivery: TypeAlias = Literal["reply", "texts", "block"]
 _MONITOR_RESPONSE_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -484,6 +487,24 @@ def _request_route(request_data: Mapping[str, object]) -> str | None:
     return route if isinstance(route, str) else None
 
 
+def _mark_scan_as_intervention(
+    request_data: dict[str, object],  # mutable-ok: the scan metadata lives in the shared request dict
+    recorded: Mapping[str, object],
+    *,
+    action: str,
+    violation_location: str,
+) -> None:
+    marked: Final = {**recorded, "action": action, "violation_location": violation_location}
+    for bucket in _METADATA_BUCKETS:
+        metadata = request_data.get(bucket)
+        if not isinstance(metadata, dict) or GUARDRAIL_SCAN_METADATA_METADATA_KEY not in metadata:
+            continue
+        entries = cast("dict[str, object]", metadata)  # cast-ok: the proxy's metadata bucket is a JSON object
+        entries[GUARDRAIL_SCAN_METADATA_METADATA_KEY] = tuple(
+            marked if entry == recorded else entry for entry in _as_items(entries[GUARDRAIL_SCAN_METADATA_METADATA_KEY])
+        )
+
+
 def _call_type(request_data: Mapping[str, object], logging_obj: Optional["LiteLLMLoggingObj"]) -> str | None:
     from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 
@@ -795,7 +816,11 @@ class GraySwanGuardrail(CustomGuardrail):
                 client_steered=bool(dynamic_body),
             )
 
-        outcome: Final = _FLAGGED_OUTCOME[self.on_flagged_action] if self._is_flagged(result) else "allow"
+        outcome: Final = (
+            self._flagged_outcome(inputs, request_data, logging_obj, is_output=is_output)
+            if self._is_flagged(result)
+            else "allow"
+        )
         self._record_scan(
             request_data,
             logging_obj,
@@ -930,6 +955,34 @@ class GraySwanGuardrail(CustomGuardrail):
             str(failure.error), status_code=status_code, error_code=error_code
         ) from failure.error
 
+    def _passthrough_delivery(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        logging_obj: Optional["LiteLLMLoggingObj"],
+        *,
+        is_output: bool,
+    ) -> PassthroughDelivery:
+        streamed: Final = request_data.get("stream") is True
+        if is_output and streamed and not self._buffers_streams():
+            return "block"
+        if not is_output or streamed or _call_type(request_data, logging_obj) in _REPLY_CALL_TYPES:
+            return "reply"
+        return "block" if inputs.get("tool_calls") else "texts"
+
+    def _flagged_outcome(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        logging_obj: Optional["LiteLLMLoggingObj"],
+        *,
+        is_output: bool,
+    ) -> ScanOutcome:
+        if self.on_flagged_action != "passthrough":
+            return _FLAGGED_OUTCOME[self.on_flagged_action]
+        delivery: Final = self._passthrough_delivery(inputs, request_data, logging_obj, is_output=is_output)
+        return "block" if delivery == "block" else "passthrough"
+
     def _buffers_streams(self) -> bool:
         from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
             UnifiedLLMGuardrails,
@@ -1025,13 +1078,17 @@ class GraySwanGuardrail(CustomGuardrail):
             guardrail_provider="grayswan",
             event_type=stage,
         )
+        scan_id: Final = activity_id if isinstance(activity_id, str) and activity_id else None
         add_guardrail_scan_id(
-            request_data,
-            activity_id if isinstance(activity_id, str) else None,
-            guardrail_name=self.guardrail_name,
-            provider="grayswan",
-            stage=stage,
+            request_data, scan_id, guardrail_name=self.guardrail_name, provider="grayswan", stage=stage
         )
+        if scan_id is not None and outcome in _INTERVENING_OUTCOMES:
+            _mark_scan_as_intervention(
+                request_data,
+                {"guardrail": self.guardrail_name, "stage": stage.value, "provider": "grayswan", "scan_id": scan_id},
+                action=outcome,
+                violation_location="output" if is_output else "input",
+            )
 
     # ------------------------------------------------------------------
     # Legacy Test Interface (for backward compatibility)
@@ -1241,17 +1298,15 @@ class GraySwanGuardrail(CustomGuardrail):
                 "Gray Swan Guardrail: Passthrough mode - replacing content with violation message"
             )
 
-            streamed: Final = request_data.get("stream") is True
-            if is_output and streamed and not self._buffers_streams():
+            delivery: Final = self._passthrough_delivery(inputs, request_data, logging_obj, is_output=is_output)
+            if delivery == "block":
                 raise self._block_exception(response_json, violated_rules, is_output=is_output)
-            if not is_output or streamed or _call_type(request_data, logging_obj) in _REPLY_CALL_TYPES:
+            if delivery == "reply":
                 self.raise_passthrough_exception(
                     violation_message=violation_message,
                     request_data=request_data,
                     detection_info=detection_info,
                 )
-            if inputs.get("tool_calls"):
-                raise self._block_exception(response_json, violated_rules, is_output=is_output)
             inputs["texts"] = [violation_message for _ in inputs.get("texts", [])]
             return inputs
 

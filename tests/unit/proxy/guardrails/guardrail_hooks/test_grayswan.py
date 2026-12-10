@@ -18,6 +18,7 @@ from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCom
 from litellm.llms.openai.completion.guardrail_translation.handler import OpenAITextCompletionHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.callback_utils import add_guardrail_scan_id, get_logging_caching_headers
 from litellm.proxy.guardrails.guardrail_hooks.grayswan import grayswan as grayswan_module
 from litellm.proxy.guardrails.guardrail_hooks.grayswan.grayswan import (
     GraySwanGuardrail,
@@ -2154,6 +2155,108 @@ async def test_passthrough_blocks_a_flagged_tool_call_on_a_route_that_cannot_ans
 
     assert blocked.value.detail["type"] == "grayswan_guardrail_block"
     assert blocked.value.detail["violation_location"] == "output"
+
+
+def _scan_metadata_header(request_data: Mapping[str, object]) -> list[Mapping[str, object]]:
+    return json.loads((get_logging_caching_headers(request_data) or {})["x-litellm-guardrail-scan-metadata"])
+
+
+_CHAT_ROUTE: Final = MappingProxyType({"user_api_key_request_route": "/v1/chat/completions"})
+_NO_TOOL_CALLS: Final[Mapping[str, object]] = MappingProxyType({})
+_A_TOOL_CALL: Final[Mapping[str, object]] = MappingProxyType({"tool_calls": [dict(_FLAGGED_TOOL_CALL)]})
+_INTERVENTIONS: Final = (
+    pytest.param("passthrough", "response", "chat", _NO_TOOL_CALLS, "passthrough", "output", id="reply"),
+    pytest.param("passthrough", "response", "chat-stream", _NO_TOOL_CALLS, "passthrough", "output", id="stream"),
+    pytest.param("passthrough", "request", "chat", _NO_TOOL_CALLS, "passthrough", "input", id="prompt"),
+    pytest.param("passthrough", "response", "no-reply", _NO_TOOL_CALLS, "passthrough", "output", id="texts-in-place"),
+    pytest.param("passthrough", "response", "no-reply", _A_TOOL_CALL, "block", "output", id="no-reply-tool-call"),
+    pytest.param("block", "request", "chat", _NO_TOOL_CALLS, "block", "input", id="blocked-prompt"),
+    pytest.param("block", "response", "chat", _NO_TOOL_CALLS, "block", "output", id="blocked-reply"),
+)
+
+
+@pytest.mark.parametrize(
+    ("on_flagged_action", "input_type", "surface", "extra_inputs", "action", "violation_location"), _INTERVENTIONS
+)
+@pytest.mark.asyncio
+async def test_an_intervention_is_named_with_its_pass_in_the_scan_metadata_header(
+    on_flagged_action: str,
+    input_type: str,
+    surface: str,
+    extra_inputs: Mapping[str, object],
+    action: str,
+    violation_location: str,
+) -> None:
+    guardrail: Final = _post_call_guardrail(on_flagged_action=on_flagged_action)
+    guardrail.async_handler = _CapturingClient({"violation": 1.0, "activity_id": "act-7"})
+    request_data: Final[dict[str, object]] = {
+        "stream": surface == "chat-stream",
+        "metadata": {} if surface == "no-reply" else dict(_CHAT_ROUTE),
+    }
+
+    with contextlib.suppress(HTTPException, ModifyResponseException):
+        await guardrail.apply_guardrail(
+            inputs={"texts": ["flagged"], **extra_inputs}, request_data=request_data, input_type=input_type
+        )
+
+    assert _scan_metadata_header(request_data) == [
+        {
+            "guardrail": "grayswan-post-call",
+            "stage": "pre_call" if input_type == "request" else "post_call",
+            "provider": "grayswan",
+            "scan_id": "act-7",
+            "action": action,
+            "violation_location": violation_location,
+        }
+    ]
+    assert _recorded_scans(request_data)[0]["guardrail_response"]["outcome"] == action
+
+
+@pytest.mark.parametrize(("on_flagged_action", "violation"), [("monitor", 1.0), ("passthrough", 0.0), ("block", 0.0)])
+@pytest.mark.asyncio
+async def test_a_scan_that_changes_nothing_carries_no_action_in_the_scan_metadata_header(
+    on_flagged_action: str, violation: float
+) -> None:
+    guardrail: Final = _post_call_guardrail(on_flagged_action=on_flagged_action)
+    guardrail.async_handler = _CapturingClient({"violation": violation, "activity_id": "act-7"})
+    request_data: Final[dict[str, object]] = {"metadata": dict(_CHAT_ROUTE)}
+
+    await guardrail.apply_guardrail(inputs={"texts": ["fine"]}, request_data=request_data, input_type="response")
+
+    assert _scan_metadata_header(request_data) == [
+        {"guardrail": "grayswan-post-call", "stage": "post_call", "provider": "grayswan", "scan_id": "act-7"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_intervention_is_named_when_the_proxy_keeps_its_metadata_in_litellm_metadata() -> None:
+    guardrail: Final = _post_call_guardrail(on_flagged_action="block")
+    guardrail.async_handler = _CapturingClient({"violation": 1.0, "activity_id": "act-7"})
+    request_data: Final[dict[str, object]] = {"litellm_metadata": {}, "metadata": {"team": "client-owned"}}
+
+    with pytest.raises(HTTPException):
+        await guardrail.apply_guardrail(inputs={"texts": ["flagged"]}, request_data=request_data, input_type="response")
+
+    (scan,) = _scan_metadata_header(request_data)
+    assert (scan["action"], scan["violation_location"]) == ("block", "output")
+    assert request_data["metadata"] == {"team": "client-owned"}
+
+
+@pytest.mark.asyncio
+async def test_an_intervention_marks_only_its_own_scan_in_the_scan_metadata_header() -> None:
+    guardrail: Final = _post_call_guardrail(on_flagged_action="passthrough")
+    request_data: Final[dict[str, object]] = {"metadata": dict(_CHAT_ROUTE)}
+    add_guardrail_scan_id(
+        request_data, "other-1", guardrail_name="other", provider="other", stage=GuardrailEventHooks.pre_call
+    )
+    guardrail.async_handler = _CapturingClient({"violation": 1.0, "activity_id": "act-7"})
+
+    with pytest.raises(ModifyResponseException):
+        await guardrail.apply_guardrail(inputs={"texts": ["flagged"]}, request_data=request_data, input_type="response")
+
+    other, own = _scan_metadata_header(request_data)
+    assert other == {"guardrail": "other", "stage": "pre_call", "provider": "other", "scan_id": "other-1"}
+    assert (own["scan_id"], own["action"], own["violation_location"]) == ("act-7", "passthrough", "output")
 
 
 @pytest.mark.asyncio
