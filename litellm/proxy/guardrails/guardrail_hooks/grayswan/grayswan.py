@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 
 GRAYSWAN_BLOCK_ERROR_MSG: Final = "Blocked by Gray Swan Guardrail"
 GRAYSWAN_BLOCK_TYPE: Final = "grayswan_guardrail_block"
+GRAYSWAN_RESPONSES_BLOCK_CODE: Final = "invalid_prompt"
 GRAYSWAN_INVALID_PARAMS_TYPE: Final = "grayswan_guardrail_invalid_params"
 GRAYSWAN_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422, 451})
 
@@ -505,9 +506,19 @@ class GraySwanGuardrailConfigError(Exception):
 
 
 class GraySwanGuardrailBlocked(HTTPException):
-    """A Gray Swan block. `code` is the machine-readable marker surfaces without a structured body still carry."""
+    """A Gray Swan block.
 
-    code: Final = GRAYSWAN_BLOCK_TYPE
+    A Responses stream that ends before its first event reports a failure from the exception's
+    attributes alone. `code` is the error code a Responses client takes as a final refusal,
+    `message` is the block message, and `provider_specific_fields` is the block detail.
+    """
+
+    code: Final = GRAYSWAN_RESPONSES_BLOCK_CODE
+
+    def __init__(self, status_code: int, detail: dict[str, object]) -> None:
+        super().__init__(status_code=status_code, detail=detail)
+        self.message = str(detail.get("error", ""))
+        self.provider_specific_fields = detail
 
 
 class GraySwanGuardrailAPIError(Exception):

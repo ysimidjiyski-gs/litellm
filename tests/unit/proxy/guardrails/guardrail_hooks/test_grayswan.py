@@ -932,7 +932,36 @@ async def test_block_uses_configured_status_and_message_and_is_a_guardrail_inter
         "activity_id": "act-1",
     }
     assert is_guardrail_intervention(exc.value)
-    assert exc.value.code == "grayswan_guardrail_block"
+
+
+@pytest.mark.parametrize(("input_type", "location"), [("request", "input"), ("response", "output")])
+@pytest.mark.asyncio
+async def test_a_block_ends_a_responses_stream_with_a_final_error_that_still_names_gray_swan(
+    input_type: Literal["request", "response"], location: str
+) -> None:
+    from litellm.proxy.common_utils.responses_stream_errors import ResponsesStreamErrorState
+
+    guardrail: Final = _guardrail(block_status_code=451)
+    guardrail.async_handler = _CapturingClient(
+        {"violation": 0.9, "violated_rule_descriptions": [dict(_NAMED_RULE)], "activity_id": "act-1"}
+    )
+
+    with pytest.raises(HTTPException) as blocked:
+        await guardrail.apply_guardrail(inputs={"texts": ["x"]}, request_data={}, input_type=input_type)
+
+    frame: Final = ResponsesStreamErrorState().format_failure(blocked.value)
+    assert frame is not None
+    event, data = frame.strip().split("\n")
+    error: Final = json.loads(data.removeprefix("data: "))["response"]["error"]
+    assert event == "event: response.failed"
+    assert (error["code"], error["message"]) == ("invalid_prompt", "Blocked by Gray Swan Guardrail: Illegal Activities")
+    assert {
+        name: error["provider_specific_fields"][name] for name in ("type", "violation_location", "activity_id")
+    } == {
+        "type": "grayswan_guardrail_block",
+        "violation_location": location,
+        "activity_id": "act-1",
+    }
 
 
 _NAMED_RULE: Final = {"rule": 6, "name": " Illegal Activities ", "description": "No crimes"}
