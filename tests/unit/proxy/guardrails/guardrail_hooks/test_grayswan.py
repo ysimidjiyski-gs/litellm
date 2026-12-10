@@ -1045,7 +1045,6 @@ def test_litellm_metadata_forwards_identity_only() -> None:
     payload = guardrail._prepare_payload([{"role": "user", "content": "hi"}], {}, request_data)
 
     assert payload["litellm_metadata"] == {
-        "user_api_key_hash": "hashed-key",
         "user_api_key_spend": 12.5,
         "user_api_key_alias": "alias",
         "user_api_key_user_id": "u1",

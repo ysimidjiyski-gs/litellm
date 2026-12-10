@@ -80,7 +80,6 @@ _MEDIA_PART_TYPES: Final = frozenset(
 )
 _REBUILT_MESSAGE_KEYS: Final = frozenset({"role", "content", "tool_calls", "function_call", "tool_call_id"})
 _FORWARDED_LITELLM_METADATA_FIELDS: Final = (
-    "user_api_key_hash",
     "user_api_key_spend",
     "user_api_key_alias",
     "user_api_key_user_id",
