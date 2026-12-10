@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 GRAYSWAN_BLOCK_ERROR_MSG: Final = "Blocked by Gray Swan Guardrail"
 GRAYSWAN_BLOCK_TYPE: Final = "grayswan_guardrail_block"
 GRAYSWAN_INVALID_PARAMS_TYPE: Final = "grayswan_guardrail_invalid_params"
-GRAYSWAN_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422})
+GRAYSWAN_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422, 451})
 
 DEFAULT_FORWARDED_HEADERS: Final = (
     "shade_scan_id",

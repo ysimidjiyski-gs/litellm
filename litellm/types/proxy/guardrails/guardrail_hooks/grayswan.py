@@ -58,9 +58,9 @@ class GraySwanGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
         default=True,
         description="Treat a detected mutation (obfuscated harmful intent) as a violation even when the violation score is below violation_threshold.",
     )
-    block_status_code: Literal[400, 403, 422] | None = Field(
+    block_status_code: Literal[400, 403, 422, 451] | None = Field(
         default=400,
-        description="HTTP status returned when on_flagged_action is 'block'. Limited to the statuses router retries and fallbacks treat as a guardrail intervention, so a block is never retried onto another deployment.",
+        description="HTTP status returned when on_flagged_action is 'block'. One of 400, 403, 422 or 451, the statuses router retries and fallbacks treat as a guardrail intervention, so a block is never retried onto another deployment. Defaults to 400.",
     )
     block_message: str | None = Field(
         default=None,

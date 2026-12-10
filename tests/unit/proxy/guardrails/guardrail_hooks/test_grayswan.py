@@ -899,7 +899,7 @@ async def test_block_decision(verdict: dict[str, object], overrides: dict[str, o
         assert (await call)["texts"] == ["x"]
 
 
-@pytest.mark.parametrize("status_code", [400, 403, 422])
+@pytest.mark.parametrize("status_code", [400, 403, 422, 451])
 @pytest.mark.asyncio
 async def test_block_uses_configured_status_and_message_and_is_a_guardrail_intervention(status_code: int) -> None:
     from litellm.integrations.custom_guardrail import is_guardrail_intervention
@@ -1002,11 +1002,32 @@ async def test_the_policy_block_message_is_only_surfaced_by_a_block(action: str,
     assert "Policy says no" not in "".join(result["texts"])
 
 
+def test_every_allowed_block_status_is_one_the_proxy_treats_as_a_guardrail_intervention() -> None:
+    from fastapi import HTTPException as FastAPIHTTPException
+
+    from litellm.integrations.custom_guardrail import is_guardrail_intervention
+    from litellm.proxy.guardrails.guardrail_hooks.grayswan.grayswan import GRAYSWAN_BLOCK_STATUS_CODES
+
+    assert sorted(GRAYSWAN_BLOCK_STATUS_CODES) == [400, 403, 422, 451]
+    assert all(
+        is_guardrail_intervention(FastAPIHTTPException(status_code=status)) for status in GRAYSWAN_BLOCK_STATUS_CODES
+    )
+
+
+def test_block_status_defaults_to_400_and_accepts_451_from_config() -> None:
+    from litellm.types.proxy.guardrails.guardrail_hooks.grayswan import GraySwanGuardrailConfigModelOptionalParams
+
+    assert GraySwanGuardrailConfigModelOptionalParams().block_status_code == 400
+    assert GraySwanGuardrail(guardrail_name="g", api_key="k").block_status_code == 400
+    assert GraySwanGuardrailConfigModelOptionalParams(block_status_code=451).block_status_code == 451
+    assert _guardrail(block_status_code="451").block_status_code == 451
+
+
 def test_block_status_outside_intervention_statuses_fails_startup_instead_of_skipping_the_guardrail() -> None:
     from litellm.proxy.guardrails.guardrail_hooks.grayswan import GraySwanGuardrailConfigError
 
     with pytest.raises(GraySwanGuardrailConfigError, match="block_status_code") as exc:
-        _guardrail(block_status_code=451)
+        _guardrail(block_status_code=409)
 
     assert not isinstance(exc.value, (ValueError, TypeError))
 
