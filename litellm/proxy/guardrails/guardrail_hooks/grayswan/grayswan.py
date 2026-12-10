@@ -76,6 +76,8 @@ _RESERVED_MONITOR_HEADERS: Final = frozenset(
 )
 _SHAPE_REJECTION_STATUSES: Final = frozenset({400, 413, 422})
 _UNAVAILABLE_ERROR_CODES: Final = frozenset({"MISSING_GRAYSWAN_API_KEY", "INVALID_API_KEY", "INVALID_ORGANIZATION"})
+_GENERIC_ERROR_CODE: Final = "HTTP_ERROR"
+_NO_POLICY_MESSAGE: Final = "No policy specified"
 _MEDIA_PART_TYPES: Final = frozenset(
     {"image", "image_url", "input_image", "input_audio", "audio", "input_file", "file", "document", "video_url"}
 )
@@ -140,8 +142,18 @@ class _MonitorFailure:
         return code if isinstance(code, str) else None
 
     @property
+    def names_no_policy(self) -> bool:
+        message: Final = getattr(self.error, "error_message", None)
+        return (
+            self.status_code == 400
+            and self.error_code == _GENERIC_ERROR_CODE
+            and isinstance(message, str)
+            and message.startswith(_NO_POLICY_MESSAGE)
+        )
+
+    @property
     def guardrail_unavailable(self) -> bool:
-        return self.error_code in _UNAVAILABLE_ERROR_CODES
+        return self.error_code in _UNAVAILABLE_ERROR_CODES or self.names_no_policy
 
     @property
     def rejected_shape(self) -> bool:
@@ -450,21 +462,32 @@ class GraySwanGuardrailBlocked(HTTPException):
 class GraySwanGuardrailAPIError(Exception):
     """Raised when the Gray Swan API returns an error."""
 
-    def __init__(self, message: str, status_code: int | None = None, error_code: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_code = error_code
+        self.error_message = error_message
 
 
-def _monitor_error_code(exc: Exception) -> str | None:
+def _monitor_error_body(exc: Exception) -> Mapping[str, object]:
     response: Final = getattr(exc, "response", None)
     if not isinstance(response, httpx.Response):
-        return None
+        return {}
     try:
-        code: Final = _str_keyed(response.json()).get("error_code")
+        return _str_keyed(response.json())
     except (ValueError, RuntimeError):
-        return None
-    return code if isinstance(code, str) else None
+        return {}
+
+
+def _text_field(body: Mapping[str, object], name: str) -> str | None:
+    value: Final = body.get(name)
+    return value if isinstance(value, str) else None
 
 
 class _MonitorDecisionError(Enum):
@@ -1068,8 +1091,12 @@ class GraySwanGuardrail(CustomGuardrail):
             return result
         except Exception as exc:
             status_code: Final = getattr(exc, "status_code", None) or getattr(exc, "exception_status_code", None)
+            error_body: Final = _monitor_error_body(exc)
             raise GraySwanGuardrailAPIError(
-                str(exc), status_code=status_code, error_code=_monitor_error_code(exc)
+                str(exc),
+                status_code=status_code,
+                error_code=_text_field(error_body, "error_code"),
+                error_message=_text_field(error_body, "message"),
             ) from exc
 
     def _process_response_internal(

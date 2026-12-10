@@ -2258,3 +2258,77 @@ async def test_a_key_or_account_refusal_still_fails_closed_when_the_client_set_e
         await guardrail.apply_guardrail(inputs={"texts": ["hi"]}, request_data=request_data, input_type="request")
 
     assert _recorded_scans(request_data)[-1]["guardrail_response"]["outcome"] == "fail_closed"
+
+
+_NO_POLICY: Final = (
+    "No policy specified. Provide a policy ID via the x-cygnal-policy-id header. "
+    "The /monitor endpoint additionally accepts a policy_id/policy_ids request field."
+)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "input_type", "allowed"),
+    [
+        ({"fail_open": True}, "request", True),
+        ({"fail_open": True}, "response", True),
+        ({"fail_open": False}, "request", False),
+        ({"fail_open_input": False, "fail_open_output": True}, "response", True),
+        ({"fail_open_input": True, "fail_open_output": False}, "response", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_deployment_without_a_policy_is_an_unavailable_guardrail_and_follows_fail_open(
+    overrides: dict[str, object], input_type: str, allowed: bool
+) -> None:
+    refusal: Final = _CygnalRefusal(400, _cygnal_error("HTTP_ERROR", _NO_POLICY))
+    guardrail: Final = _guardrail_refused_with(refusal, **overrides)
+    request_data: Final[dict[str, object]] = {**_REQUEST_DATA, "litellm_logging_obj": _LoggingObj("acompletion")}
+
+    if allowed:
+        assert (await _conversation_scan(guardrail, request_data, input_type))["texts"] == ["summarize my inbox"]
+    else:
+        with pytest.raises(GraySwanGuardrailAPIError):
+            await _conversation_scan(guardrail, request_data, input_type)
+
+    assert _recorded_scans(request_data)[-1]["guardrail_response"]["outcome"] == (
+        "fail_open" if allowed else "fail_closed"
+    )
+    assert refusal.calls == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (400, _cygnal_error("HTTP_ERROR", "Deferred judgments require activity storage.")),
+        (400, _cygnal_error("HTTP_ERROR", f"Unknown Cygnal model. {_NO_POLICY}")),
+        (400, _cygnal_error("VALIDATION_ERROR", _NO_POLICY)),
+        (400, _cygnal_error(None, _NO_POLICY)),
+        (422, _cygnal_error("HTTP_ERROR", _NO_POLICY)),
+        (400, json.dumps({"error_code": "HTTP_ERROR", "detail": _NO_POLICY}).encode()),
+        (400, json.dumps({"error_code": "HTTP_ERROR", "message": [_NO_POLICY]}).encode()),
+    ],
+)
+@pytest.mark.asyncio
+async def test_only_the_generic_400_that_names_no_policy_is_read_as_a_missing_policy(status: int, body: bytes) -> None:
+    refusal: Final = _CygnalRefusal(status, body)
+    guardrail: Final = _guardrail_refused_with(refusal, fail_open=True)
+
+    with pytest.raises(GraySwanGuardrailAPIError):
+        await _conversation_scan(guardrail, {}, "request")
+
+    assert refusal.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_a_missing_policy_still_fails_closed_when_the_client_set_extra_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    refusal: Final = _CygnalRefusal(400, _cygnal_error("HTTP_ERROR", _NO_POLICY))
+    guardrail: Final = _guardrail_refused_with(refusal, fail_open=True)
+    request_data: Final[dict[str, object]] = {
+        "guardrails": [{"grayswan-test": {"extra_body": {"reasoning_mode": "off"}}}]
+    }
+
+    with pytest.raises(GraySwanGuardrailAPIError):
+        await guardrail.apply_guardrail(inputs={"texts": ["hi"]}, request_data=request_data, input_type="request")
