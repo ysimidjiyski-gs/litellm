@@ -2015,16 +2015,30 @@ def _responses_late_body_frames(produced: object) -> tuple[bytes, ...]:
     return tuple(frame.encode() for frame in _responses_error_frames(with_status))
 
 
+def _is_anthropic_error_body(body: bytes) -> bool:
+    try:
+        return JSON_OBJECT.validate_json(body).get("type") == "error"
+    except ValidationError:
+        return False
+
+
+def _anthropic_late_body_frames(produced: object) -> tuple[bytes, ...]:
+    body: Final = bytes(require_attributes(produced, _RenderedBody, "body").body)
+    if not _is_anthropic_error_body(body):
+        return _openai_late_body_frames(produced)
+    return (b"event: error\ndata: " + body + b"\n\n",)
+
+
 OPENAI_LATE_SSE_FRAMING: Final = LateSseFraming(failure=_openai_late_failure_frames, body=_openai_late_body_frames)
 ANTHROPIC_LATE_SSE_FRAMING: Final = LateSseFraming(
-    failure=_anthropic_late_failure_frames, body=_openai_late_body_frames
+    failure=_anthropic_late_failure_frames, body=_anthropic_late_body_frames
 )
 RESPONSES_LATE_SSE_FRAMING: Final = LateSseFraming(
     failure=_responses_late_failure_frames, body=_responses_late_body_frames
 )
 
 
-def _anthropic_first_chunk_failure(exc: Exception) -> AnthropicErrorSseFrame:
+def _anthropic_failure_frame(exc: Exception) -> AnthropicErrorSseFrame:
     answered: Final = proxy_exception_from_route_error(with_answered_status(exc))
     return anthropic_error_sse_frame(
         status_code=error_status_code(answered, status.HTTP_500_INTERNAL_SERVER_ERROR),
@@ -2050,7 +2064,7 @@ class FirstChunkSseFraming:
 OPENAI_FIRST_CHUNK_FRAMING: Final = FirstChunkSseFraming(
     data_payload=_sse_data_payload, error_frames=_sse_error_frames, lowest_error_status=HTTPStatus.CONTINUE
 )
-ANTHROPIC_FIRST_CHUNK_FRAMING: Final = replace(OPENAI_FIRST_CHUNK_FRAMING, json_failure=_anthropic_first_chunk_failure)
+ANTHROPIC_FIRST_CHUNK_FRAMING: Final = replace(OPENAI_FIRST_CHUNK_FRAMING, json_failure=_anthropic_failure_frame)
 RESPONSES_FIRST_CHUNK_FRAMING: Final = FirstChunkSseFraming(
     data_payload=_responses_event_data_payload,
     error_frames=_responses_error_frames,
@@ -6200,6 +6214,7 @@ class ProxyBaseLLMRequestProcessing:
         flush_tail: Callable[[], bytes] | None = None,
         seal_open_frame: Callable[[bytes], str] | None = None,
         answer_status: Callable[[Exception], Exception] | None = None,
+        serialize_http_exception: Callable[[HTTPException], str] | None = None,
     ) -> AsyncGenerator[str, None]:
         """
         Shared streaming data generator: runs proxy iterator hook, per-chunk hook,
@@ -6218,6 +6233,11 @@ class ProxyBaseLLMRequestProcessing:
 
         ``answer_status`` gives a failure the status the route answers it with
         before the failure hook records it.
+
+        ``serialize_http_exception`` turns a failure that is an ``HTTPException``
+        into the frame that ends the stream. Without it the exception is raised,
+        and a raise only reaches the client as an error while no byte has gone
+        out, after that it cuts the connection.
         """
         verbose_proxy_logger.debug("inside generator")
         # Resolve per-stream (not per-chunk) whether the heavy per-chunk path
@@ -6340,7 +6360,7 @@ class ProxyBaseLLMRequestProcessing:
                 failure,
             )
 
-            if isinstance(failure, HTTPException):
+            if isinstance(failure, HTTPException) and serialize_http_exception is None:
                 if failure is e:
                     raise
                 raise failure from e
@@ -6353,7 +6373,11 @@ class ProxyBaseLLMRequestProcessing:
                 provider_specific_fields=relayed_provider_specific_fields(failure),
             )
             stream_completed = True
-            error_frame: Final = serialize_error(proxy_exception)
+            error_frame: Final = (
+                serialize_http_exception(failure)
+                if isinstance(failure, HTTPException) and serialize_http_exception is not None
+                else serialize_error(proxy_exception)
+            )
             seal: Final = "" if seal_open_frame is None else seal_open_frame(recent_tail)
             yield seal + error_frame if seal else error_frame
         finally:
@@ -6425,6 +6449,7 @@ class ProxyBaseLLMRequestProcessing:
             flush_tail=None if restamper is None else restamper.flush,
             seal_open_frame=seal_open_sse_frame,
             answer_status=with_answered_status,
+            serialize_http_exception=_anthropic_failure_frame,
         )
 
     process_chunk_with_cost_injection = staticmethod(process_chunk_with_cost_injection)

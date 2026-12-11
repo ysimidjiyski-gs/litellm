@@ -3071,9 +3071,12 @@ _BLOCK_DETAIL_NAMING_ITS_GUARDRAIL: Final = MappingProxyType(
 
 
 class _BlockEveryStreamBeforeItsFirstChunk(CustomGuardrail):
+    seconds_before_the_block: float = 0.0
+
     async def async_post_call_streaming_iterator_hook(
         self, user_api_key_dict: ProxyUserAPIKeyAuth, response: object, request_data: dict[str, object]
     ) -> AsyncGenerator[str, None]:
+        await asyncio.sleep(self.seconds_before_the_block)
         add_guardrail_scan_id(
             request_data,
             "scan-1",
@@ -3098,7 +3101,10 @@ async def _route_to_the_upstream_messages_stream(
 
 
 async def _stream_blocked_on_route(
-    monkeypatch: pytest.MonkeyPatch, route_type: Literal["anthropic_messages", "acompletion"], path: str
+    monkeypatch: pytest.MonkeyPatch,
+    route_type: Literal["anthropic_messages", "acompletion"],
+    path: str,
+    seconds_before_the_block: float = 0.0,
 ) -> Response:
     import litellm.proxy.common_request_processing as crp
     from litellm.proxy import proxy_server
@@ -3106,6 +3112,7 @@ async def _stream_blocked_on_route(
     rail: Final = _BlockEveryStreamBeforeItsFirstChunk(
         guardrail_name="scan-then-block", event_hook=GuardrailEventHooks.post_call, default_on=True
     )
+    rail.seconds_before_the_block = seconds_before_the_block
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     monkeypatch.setattr(crp, "route_request", _route_to_the_upstream_messages_stream)
     monkeypatch.setattr(litellm, "callbacks", [rail])
@@ -3154,6 +3161,35 @@ async def test_a_messages_stream_blocked_before_its_first_byte_answers_the_route
         {"guardrail": "scan-then-block", "stage": "post_call", "provider": "test", "scan_id": "scan-1"}
     ]
     assert json.loads(response.body) == {
+        "type": "error",
+        "error": {
+            "type": "api_error",
+            "message": "Blocked by policy",
+            "provider_specific_fields": dict(_BLOCK_DETAIL_NAMING_ITS_GUARDRAIL),
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_messages_stream_blocked_after_a_ping_ends_with_an_anthropic_error_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "anthropic_sse_ping_interval_seconds", 0.05)
+
+    response: Final = await _stream_blocked_on_route(
+        monkeypatch, "anthropic_messages", "/v1/messages", seconds_before_the_block=0.2
+    )
+
+    assert isinstance(response, StreamingResponse)
+    assert response.status_code == 200
+    frames: Final = [
+        chunk if isinstance(chunk, str) else bytes(chunk).decode() async for chunk in response.body_iterator
+    ]
+    assert frames[0] == ANTHROPIC_PING_SSE_CHUNK
+    assert set(frames[:-1]) == {ANTHROPIC_PING_SSE_CHUNK}
+    event_line, data_line, first_blank, second_blank = frames[-1].split("\n")
+    assert (event_line, first_blank, second_blank) == ("event: error", "", "")
+    assert json.loads(data_line.removeprefix("data: ")) == {
         "type": "error",
         "error": {
             "type": "api_error",
@@ -15696,6 +15732,45 @@ async def test_ttft_keepalive_relays_a_late_non_streaming_body_as_an_sse_frame()
     assert collected[-1] == b"data: [DONE]\n\n"
 
 
+_ANTHROPIC_BLOCK_BODY: Final = MappingProxyType(
+    {"type": "error", "error": {"type": "api_error", "message": "Blocked by policy"}}
+)
+_ANTHROPIC_MESSAGE_BODY: Final = MappingProxyType({"type": "message", "role": "assistant", "content": []})
+
+
+@pytest.mark.asyncio
+async def test_ttft_keepalive_relays_a_late_anthropic_error_body_as_an_error_event() -> None:
+    async def slow_block() -> Response:
+        await asyncio.sleep(0.2)
+        return JSONResponse(status_code=451, content=dict(_ANTHROPIC_BLOCK_BODY))
+
+    response: Final = await open_sse_before_first_byte(
+        slow_block(), ping_interval_seconds=0.05, late_framing=ANTHROPIC_LATE_SSE_FRAMING
+    )
+    collected: Final = await _drain(response)
+
+    assert collected[0] == TTFT_PING
+    assert set(collected[:-1]) == {TTFT_PING}
+    event_line, data_line, first_blank, second_blank = collected[-1].decode().split("\n")
+    assert (event_line, first_blank, second_blank) == ("event: error", "", "")
+    assert json.loads(data_line.removeprefix("data: ")) == dict(_ANTHROPIC_BLOCK_BODY)
+
+
+@pytest.mark.asyncio
+async def test_ttft_keepalive_relays_a_late_anthropic_message_body_as_a_data_frame() -> None:
+    async def slow_message() -> Response:
+        await asyncio.sleep(0.2)
+        return JSONResponse(status_code=200, content=dict(_ANTHROPIC_MESSAGE_BODY))
+
+    response: Final = await open_sse_before_first_byte(
+        slow_message(), ping_interval_seconds=0.05, late_framing=ANTHROPIC_LATE_SSE_FRAMING
+    )
+    collected: Final = await _drain(response)
+
+    assert json.loads(collected[-2].decode().removeprefix("data: ").strip()) == dict(_ANTHROPIC_MESSAGE_BODY)
+    assert collected[-1] == b"data: [DONE]\n\n"
+
+
 async def _slow_rate_limit_failure() -> Response:
     await asyncio.sleep(0.2)
     raise HTTPException(status_code=429, detail="rate limited")
@@ -17869,6 +17944,25 @@ class TestAnthropicMessagesStreamErrorFrame:
         assert payload["type"] == "error"
         assert payload["error"]["type"] == expected_error_type
         assert "upstream stopped sending" in payload["error"]["message"]
+
+    async def test_an_http_exception_ends_the_stream_as_an_anthropic_error_event_instead_of_raising(self) -> None:
+        blocked: Final = HTTPException(status_code=451, detail=dict(_BLOCK_DETAIL))
+
+        frames: Final = [frame async for frame in self._sse_generator_failing_with(blocked)]
+
+        assert len(frames) == 1
+        assert isinstance(frames[0], AnthropicErrorSseFrame)
+        assert frames[0].status_code == 451
+        event_line, data_line, first_blank, second_blank = frames[0].split("\n")
+        assert (event_line, first_blank, second_blank) == ("event: error", "", "")
+        assert json.loads(data_line.removeprefix("data: ")) == {
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": "Blocked by policy",
+                "provider_specific_fields": dict(_BLOCK_DETAIL),
+            },
+        }
 
     async def test_mid_stream_failure_relays_redacted_provider_fields(self) -> None:
         failure: Final = litellm.BadRequestError(
