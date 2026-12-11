@@ -624,6 +624,7 @@ async def responses_api(
     except ModifyResponseException as e:
         # Guardrail passthrough: return violation message in Responses API format (200)
         _data: Final = e.request_data
+        block_headers: Final = ProxyBaseLLMRequestProcessing.passthrough_block_headers(e, user_api_key_dict)
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
@@ -637,7 +638,10 @@ async def responses_api(
                 for chunk in block_chunks:
                     yield chunk.decode()
 
-            return await create_response(generator=_blocked_stream(), media_type="text/event-stream", headers={})
+            return await create_response(
+                generator=_blocked_stream(), media_type="text/event-stream", headers=block_headers
+            )
+        fastapi_response.headers.update(block_headers)
         return build_blocked_response(e)
     except Exception as e:
         raise await processor.handle_llm_api_exception(

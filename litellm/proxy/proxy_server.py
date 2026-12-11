@@ -13436,6 +13436,7 @@ async def _stream_chat_passthrough_block(
 ) -> StreamingResponse:
     # Read before post_call_failure_hook, which pops it from the request data.
     logging_obj: Final = e.request_data.get("litellm_logging_obj")
+    block_headers: Final = ProxyBaseLLMRequestProcessing.passthrough_block_headers(e, user_api_key_dict)
     # The stream wrapper below logs this reply as a success event once it has been sent.
     await _record_passthrough_block(e, user_api_key_dict, reply_logs_success=True)
     streaming_response: Final = litellm.CustomStreamWrapper(
@@ -13455,12 +13456,14 @@ async def _stream_chat_passthrough_block(
         ),
         media_type="text/event-stream",
         status_code=200,
+        headers=block_headers,
     )
 
 
 async def _stream_text_completion_passthrough_block(
     e: ModifyResponseException, user_api_key_dict: UserAPIKeyAuth, request: Request
 ) -> StreamingResponse:
+    block_headers: Final = ProxyBaseLLMRequestProcessing.passthrough_block_headers(e, user_api_key_dict)
     await _record_passthrough_block(e, user_api_key_dict)
     streaming_response: Final = litellm.TextCompletionStreamWrapper(
         completion_stream=litellm.utils.ModelResponseIterator(
@@ -13477,6 +13480,7 @@ async def _stream_text_completion_passthrough_block(
         ),
         media_type="text/event-stream",
         status_code=200,
+        headers=block_headers,
     )
 
 
@@ -13578,6 +13582,7 @@ async def chat_completion(
     except ModifyResponseException as e:
         if data.get("stream") is True:
             return await _stream_chat_passthrough_block(e, user_api_key_dict, request)
+        fastapi_response.headers.update(ProxyBaseLLMRequestProcessing.passthrough_block_headers(e, user_api_key_dict))
         await _record_passthrough_block(e, user_api_key_dict)
         return _passthrough_block_response(e)
     except RejectedRequestError as e:
@@ -13700,6 +13705,7 @@ async def completion(
     except ModifyResponseException as e:
         if e.request_data.get("stream") is True:
             return await _stream_text_completion_passthrough_block(e, user_api_key_dict, request)
+        fastapi_response.headers.update(ProxyBaseLLMRequestProcessing.passthrough_block_headers(e, user_api_key_dict))
         await _record_passthrough_block(e, user_api_key_dict)
         text_completion_response: Final = litellm.TextCompletionResponse()
         text_completion_response.choices[0].text = e.message

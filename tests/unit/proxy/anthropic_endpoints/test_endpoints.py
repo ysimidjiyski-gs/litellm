@@ -265,6 +265,32 @@ class TestBlockedResponseUsage:
         mock_logging.post_call_failure_hook.assert_awaited_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_blocked_endpoint_response_carries_the_scan_headers_of_the_guardrail(self, stream: bool) -> None:
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        from litellm.integrations.custom_guardrail import ModifyResponseException
+
+        request_data: Final = {"stream": stream, "metadata": {"guardrail_scan_ids": ("scan-1",)}}
+        exc: Final = ModifyResponseException(
+            message="blocked by guardrail", model="claude-haiku-5-5", request_data=request_data, guardrail_name="rail"
+        )
+        fastapi_response: Final = Response()
+
+        with (
+            patch.object(ep, "read_request_body", new=AsyncMock(return_value={"stream": stream})),
+            patch.object(ep.ProxyBaseLLMRequestProcessing, "base_process_llm_request", new=AsyncMock(side_effect=exc)),
+            patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
+        ):
+            mock_logging.post_call_failure_hook = AsyncMock()
+            reply: Final = await ep.anthropic_response(
+                fastapi_response=fastapi_response, request=MagicMock(), user_api_key_dict=UserAPIKeyAuth()
+            )
+
+        headers: Final = reply.headers if isinstance(reply, StreamingResponse) else fastapi_response.headers
+        assert isinstance(reply, StreamingResponse) is stream
+        assert headers["x-litellm-guardrail-scan-id"] == "scan-1"
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "rails",
         ((), (_RewriteEveryStreamedReply(guardrail_name="post-call-rewrite", default_on=True),)),

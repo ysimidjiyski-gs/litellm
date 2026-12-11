@@ -33,6 +33,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyRespons
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.callback_utils import add_guardrail_scan_id
 from litellm.proxy.proxy_server import chat_completion, completion
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
@@ -223,6 +224,7 @@ async def _reply(
     released: asyncio.Event,
     keepalive_interval: float | None,
     route: str | None = None,
+    fastapi_response: Response | None = None,
 ) -> tuple[object, tuple[str, ...]]:
     endpoint: Final = chat_completion if path == "/v1/chat/completions" else completion
     with (
@@ -236,7 +238,7 @@ async def _reply(
     ):
         response: Final = await endpoint(
             request=_post(path, body),
-            fastapi_response=Response(),
+            fastapi_response=fastapi_response or Response(),
             user_api_key_dict=UserAPIKeyAuth(request_route=route),
         )
         if not isinstance(response, StreamingResponse):
@@ -296,6 +298,46 @@ async def test_a_blocked_text_completion_stream_gets_the_block_message(keepalive
     assert "".join(chunk.choices[0].text or "" for chunk in chunks) == _BLOCK_TEXT
     assert chunks[-1].choices[0].finish_reason == "content_filter"
     assert [type(failure) for failure in blocker.failures] == [ModifyResponseException]
+
+
+class _BlockAfterRecordingAScan(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="scan-then-block", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        add_guardrail_scan_id(
+            data, "scan-1", guardrail_name=self.guardrail_name, provider="test", stage=GuardrailEventHooks.pre_call
+        )
+        self.raise_passthrough_exception(violation_message=_BLOCK_TEXT, request_data=data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/chat/completions", {"model": "gpt-4o", "messages": [], "stream": False}),
+        ("/v1/chat/completions", {"model": "gpt-4o", "messages": [], "stream": True}),
+        ("/v1/completions", {"model": "gpt-4o", "prompt": "hi", "stream": False}),
+        ("/v1/completions", {"model": "gpt-4o", "prompt": "hi", "stream": True}),
+    ],
+    ids=["chat", "chat-streamed", "text", "text-streamed"],
+)
+async def test_a_blocked_reply_carries_the_scan_headers_of_the_guardrail_that_blocked_it(
+    path: str, body: Mapping[str, object]
+) -> None:
+    released: Final = asyncio.Event()
+    released.set()
+    fastapi_response: Final = Response()
+
+    reply, _ = await _reply(path, body, _BlockAfterRecordingAScan(), released, None, fastapi_response=fastapi_response)
+
+    headers: Final = reply.headers if isinstance(reply, StreamingResponse) else fastapi_response.headers
+    assert headers["x-litellm-guardrail-scan-id"] == "scan-1"
+    assert json.loads(headers["x-litellm-guardrail-scan-metadata"]) == [
+        {"guardrail": "scan-then-block", "stage": "pre_call", "provider": "test", "scan_id": "scan-1"}
+    ]
 
 
 @pytest.mark.asyncio

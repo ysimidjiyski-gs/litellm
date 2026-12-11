@@ -6921,9 +6921,21 @@ class TestCursorGateRecognizesRoutingGroups:
 BLOCK_MESSAGE = "Content flagged by policy, response withheld"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_blocked_responses_reply_carries_the_scan_headers_of_the_guardrail(stream: bool) -> None:
+    response = _post_blocked_responses(
+        None, payload={"stream": stream}, request_metadata={"guardrail_scan_ids": ("scan-1",)}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream") is stream
+    assert response.headers["x-litellm-guardrail-scan-id"] == "scan-1"
+
+
 def _post_blocked_responses(
     original_response: ResponsesAPIResponse | litellm.ModelResponse | None,
     payload: Mapping[str, object] | None = None,
+    request_metadata: Mapping[str, object] | None = None,
 ) -> httpx.Response:
     from litellm.integrations.custom_guardrail import ModifyResponseException
     from litellm.proxy._types import UserAPIKeyAuth
@@ -6932,7 +6944,7 @@ def _post_blocked_responses(
     exc = ModifyResponseException(
         message=BLOCK_MESSAGE,
         model="gpt-4o-mini",
-        request_data={"model": "gpt-4o-mini", "input": "hi"},
+        request_data={"model": "gpt-4o-mini", "input": "hi", "metadata": dict(request_metadata or {})},
         guardrail_name="zero-usage-regression",
         original_response=original_response,
     )

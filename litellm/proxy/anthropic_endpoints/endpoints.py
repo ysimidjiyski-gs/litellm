@@ -223,7 +223,10 @@ async def anthropic_response(
             _strip_total_tokens_from_anthropic_response(result)
         return result
     except ModifyResponseException as e:
-        block_headers: Final = litellm_call_id_headers(base_llm_response_processor.litellm_call_id) or _NO_HEADERS
+        block_headers: Final = {
+            **ProxyBaseLLMRequestProcessing.passthrough_block_headers(e, user_api_key_dict),
+            **(litellm_call_id_headers(base_llm_response_processor.litellm_call_id) or _NO_HEADERS),
+        }
         if data.get("stream") is True:
             return await _stream_passthrough_block(e, proxy_logging_obj, user_api_key_dict, block_headers)
         await _record_passthrough_block(e, proxy_logging_obj, user_api_key_dict)
