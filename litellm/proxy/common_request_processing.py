@@ -20,7 +20,7 @@ from collections.abc import (
     Sequence,
     Sized,
 )
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache, partial
 from http import HTTPStatus
@@ -2024,18 +2024,33 @@ RESPONSES_LATE_SSE_FRAMING: Final = LateSseFraming(
 )
 
 
+def _anthropic_first_chunk_failure(exc: Exception) -> AnthropicErrorSseFrame:
+    answered: Final = proxy_exception_from_route_error(with_answered_status(exc))
+    return anthropic_error_sse_frame(
+        status_code=error_status_code(answered, status.HTTP_500_INTERNAL_SERVER_ERROR),
+        raw_message=answered.message,
+        provider_specific_fields=answered.provider_specific_fields,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class FirstChunkSseFraming:
-    """How a stream's first chunk is read for an error, and how the stream ends when reading it fails."""
+    """How a stream's first chunk is read for an error, and how the stream ends when reading it fails.
+
+    A framing with `json_failure` answers a failed read as the JSON error that frame carries, at the
+    frame's status, instead of ending the stream with `error_frames`.
+    """
 
     data_payload: SseDataPayload
     error_frames: Callable[[Mapping[str, object]], tuple[str, ...]]
     lowest_error_status: int
+    json_failure: Callable[[Exception], AnthropicErrorSseFrame] | None = None
 
 
 OPENAI_FIRST_CHUNK_FRAMING: Final = FirstChunkSseFraming(
     data_payload=_sse_data_payload, error_frames=_sse_error_frames, lowest_error_status=HTTPStatus.CONTINUE
 )
+ANTHROPIC_FIRST_CHUNK_FRAMING: Final = replace(OPENAI_FIRST_CHUNK_FRAMING, json_failure=_anthropic_first_chunk_failure)
 RESPONSES_FIRST_CHUNK_FRAMING: Final = FirstChunkSseFraming(
     data_payload=_responses_event_data_payload,
     error_frames=_responses_error_frames,
@@ -2073,6 +2088,16 @@ async def _resolve_stream_headers(
 _NO_GENERAL_SETTINGS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+def _anthropic_json_error_response(
+    frame: AnthropicErrorSseFrame, headers: Mapping[str, str], general_settings: Mapping[str, object]
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=frame.status_code,
+        content=frame.json_body(error_body_call_id(general_settings, headers.get(LITELLM_CALL_ID_HEADER))),
+        headers=headers,
+    )
+
+
 async def create_response(
     generator: AsyncGenerator[str | bytes, None] | Coroutine[object, object, AsyncGenerator[str | bytes, None]],
     media_type: str,
@@ -2107,13 +2132,7 @@ async def create_response(
         if isinstance(first_chunk_value, AnthropicErrorSseFrame):
             with contextlib.suppress(Exception):
                 await generator.aclose()
-            return JSONResponse(
-                status_code=first_chunk_value.status_code,
-                content=first_chunk_value.json_body(
-                    error_body_call_id(general_settings, resolved_headers.get(LITELLM_CALL_ID_HEADER))
-                ),
-                headers=resolved_headers,
-            )
+            return _anthropic_json_error_response(first_chunk_value, resolved_headers, general_settings)
 
         if first_chunk_value is not None:
             try:
@@ -2171,6 +2190,11 @@ async def create_response(
     except Exception as e:
         # Unexpected error consuming first chunk.
         verbose_proxy_logger.exception("Error consuming first chunk from generator: %s", e)
+
+        if framing.json_failure is not None:
+            return _anthropic_json_error_response(
+                framing.json_failure(e), await _resolve_stream_headers(headers, refresh_headers), general_settings
+            )
 
         error_status, error_obj = sse_error_payload(e)
 
@@ -4408,7 +4432,9 @@ class ProxyBaseLLMRequestProcessing:
                     contents=contents,
                     skip_pre_call_logic=skip_pre_call_logic,
                     read_stream_on_after_disconnect=read_stream_on_after_disconnect,
-                    first_chunk_framing=sse_framing.first_chunk,
+                    first_chunk_framing=(
+                        ANTHROPIC_FIRST_CHUNK_FRAMING if answers_as_anthropic else sse_framing.first_chunk
+                    ),
                 ),
             ),
             ping_interval_seconds=ttft_keepalive_interval(self.data, llm_router),

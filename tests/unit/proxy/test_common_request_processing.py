@@ -64,6 +64,7 @@ from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErro
 from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck
 from litellm.proxy.common_request_processing import (
+    ANTHROPIC_FIRST_CHUNK_FRAMING,
     ANTHROPIC_LATE_SSE_FRAMING,
     OPENAI_FIRST_CHUNK_FRAMING,
     RESPONSES_FIRST_CHUNK_FRAMING,
@@ -96,7 +97,10 @@ from litellm.proxy.common_request_processing import (
     sse_error_payload,
     ttft_keepalive_interval,
 )
-from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
+from litellm.proxy.common_utils.callback_utils import (
+    add_guardrail_scan_id,
+    add_guardrail_to_applied_guardrails_header,
+)
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.sse_keepalive import ANTHROPIC_PING_SSE_CHUNK
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -117,6 +121,7 @@ from litellm.router_rust.invoke.streaming import (
     StreamAttempt,
     open_attempt_stream,
 )
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
 from litellm.types.utils import (
     CachingDetails,
@@ -3047,6 +3052,141 @@ async def _stream_failing_before_its_first_chunk() -> AsyncGenerator[str, None]:
     yield _fail_stream_setup()
 
 
+_BLOCK_DETAIL: Final = MappingProxyType(
+    {"error": "Blocked by policy", "type": "guardrail_block", "violation_location": "output"}
+)
+
+
+def _block_stream() -> str:
+    raise HTTPException(status_code=451, detail=dict(_BLOCK_DETAIL))
+
+
+async def _stream_blocked_before_its_first_chunk() -> AsyncGenerator[str, None]:
+    yield _block_stream()
+
+
+_BLOCK_DETAIL_NAMING_ITS_GUARDRAIL: Final = MappingProxyType(
+    {**_BLOCK_DETAIL, "guardrail_name": "scan-then-block", "guardrail_mode": "post_call"}
+)
+
+
+class _BlockEveryStreamBeforeItsFirstChunk(CustomGuardrail):
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: ProxyUserAPIKeyAuth, response: object, request_data: dict[str, object]
+    ) -> AsyncGenerator[str, None]:
+        add_guardrail_scan_id(
+            request_data,
+            "scan-1",
+            guardrail_name=self.guardrail_name,
+            provider="test",
+            stage=GuardrailEventHooks.post_call,
+        )
+        yield _block_stream()
+
+
+async def _upstream_messages_stream() -> AsyncGenerator[bytes, None]:
+    yield b'event: message_start\ndata: {"type": "message_start"}\n\n'
+
+
+async def _route_to_the_upstream_messages_stream(
+    **_: object,
+) -> Coroutine[object, object, AsyncGenerator[bytes, None]]:
+    async def call() -> AsyncGenerator[bytes, None]:
+        return _upstream_messages_stream()
+
+    return call()
+
+
+async def _stream_blocked_on_route(
+    monkeypatch: pytest.MonkeyPatch, route_type: Literal["anthropic_messages", "acompletion"], path: str
+) -> Response:
+    import litellm.proxy.common_request_processing as crp
+    from litellm.proxy import proxy_server
+
+    rail: Final = _BlockEveryStreamBeforeItsFirstChunk(
+        guardrail_name="scan-then-block", event_hook=GuardrailEventHooks.post_call, default_on=True
+    )
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    monkeypatch.setattr(crp, "route_request", _route_to_the_upstream_messages_stream)
+    monkeypatch.setattr(litellm, "callbacks", [rail])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    ProxyLogging._callback_capabilities_cache.clear()
+    logging_obj: Final = Logging(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type=route_type,
+        start_time=datetime.datetime.now(),
+        litellm_call_id="call-451",
+        function_id="blocked-stream",
+    )
+    try:
+        return await ProxyBaseLLMRequestProcessing(
+            data={"model": "m", "stream": True, "litellm_logging_obj": logging_obj, "litellm_call_id": "call-451"}
+        ).base_process_llm_request(
+            request=Request({"type": "http", "method": "POST", "path": path, "query_string": b"", "headers": []}),
+            fastapi_response=Response(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            route_type=route_type,
+            proxy_logging_obj=proxy_logging,
+            general_settings={},
+            proxy_config=MagicMock(spec=ProxyConfig),
+            select_data_generator=None if route_type == "anthropic_messages" else proxy_server.select_data_generator,
+            llm_router=None,
+            skip_pre_call_logic=True,
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_messages_stream_blocked_before_its_first_byte_answers_the_route_as_an_anthropic_json_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response: Final = await _stream_blocked_on_route(monkeypatch, "anthropic_messages", "/v1/messages")
+
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 451
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["x-litellm-call-id"] == "call-451"
+    assert response.headers["x-litellm-guardrail-scan-id"] == "scan-1"
+    assert json.loads(response.headers["x-litellm-guardrail-scan-metadata"]) == [
+        {"guardrail": "scan-then-block", "stage": "post_call", "provider": "test", "scan_id": "scan-1"}
+    ]
+    assert json.loads(response.body) == {
+        "type": "error",
+        "error": {
+            "type": "api_error",
+            "message": "Blocked by policy",
+            "provider_specific_fields": dict(_BLOCK_DETAIL_NAMING_ITS_GUARDRAIL),
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_chat_stream_blocked_before_its_first_byte_still_ends_in_openai_error_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response: Final = await _stream_blocked_on_route(monkeypatch, "acompletion", "/v1/chat/completions")
+
+    assert isinstance(response, StreamingResponse)
+    assert response.status_code == 451
+    assert response.headers["x-litellm-guardrail-scan-id"] == "scan-1"
+    error_frame, done_frame = [
+        chunk if isinstance(chunk, str) else bytes(chunk).decode() async for chunk in response.body_iterator
+    ]
+    assert done_frame == "data: [DONE]\n\n"
+    assert json.loads(error_frame.removeprefix("data: ")) == {
+        "error": {
+            "message": "Blocked by policy",
+            "type": "invalid_request_error",
+            "param": None,
+            "code": "451",
+            "provider_specific_fields": dict(_BLOCK_DETAIL_NAMING_ITS_GUARDRAIL),
+        }
+    }
+
+
 @pytest.mark.asyncio
 class TestCommonRequestProcessingHelpers:
     async def consume_stream(self, streaming_response: StreamingResponse) -> list:
@@ -3722,6 +3862,49 @@ class TestCommonRequestProcessingHelpers:
         assert json.loads(response.body) == {
             "type": "error",
             "error": {"type": "rate_limit_error", "message": "slow down", "litellm_call_id": "call-8609"},
+        }
+
+    async def test_a_messages_stream_that_raises_a_block_before_its_first_byte_answers_as_an_anthropic_json_error(
+        self,
+    ) -> None:
+        async def refresh_headers() -> Mapping[str, str]:
+            return {"x-litellm-call-id": "call-8609", "x-litellm-guardrail-scan-id": "scan-1"}
+
+        response: Final = await create_response(
+            _stream_blocked_before_its_first_chunk(),
+            "text/event-stream",
+            {"x-litellm-call-id": "call-8609"},
+            refresh_headers=refresh_headers,
+            general_settings={"include_call_id_in_error_body": True},
+            framing=ANTHROPIC_FIRST_CHUNK_FRAMING,
+        )
+
+        assert isinstance(response, JSONResponse)
+        assert response.status_code == 451
+        assert response.headers["content-type"] == "application/json"
+        assert response.headers["x-litellm-guardrail-scan-id"] == "scan-1"
+        assert json.loads(response.body) == {
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": "Blocked by policy",
+                "provider_specific_fields": dict(_BLOCK_DETAIL),
+                "litellm_call_id": "call-8609",
+            },
+        }
+
+    async def test_a_messages_stream_whose_setup_fails_before_its_first_byte_answers_as_an_anthropic_json_error(
+        self,
+    ) -> None:
+        response: Final = await create_response(
+            _stream_failing_before_its_first_chunk(), "text/event-stream", {}, framing=ANTHROPIC_FIRST_CHUNK_FRAMING
+        )
+
+        assert isinstance(response, JSONResponse)
+        assert response.status_code == 500
+        assert json.loads(response.body) == {
+            "type": "error",
+            "error": {"type": "api_error", "message": "stream setup failed"},
         }
 
     async def test_an_error_event_after_a_keepalive_ping_still_streams(self):
