@@ -32,6 +32,10 @@ class GraySwanGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
         default=None,
         description="Default Gray Swan category definitions to send with each request.",
     )
+    streaming_buffer_until_moderated: bool | None = Field(
+        default=None,
+        description="When True, withhold a streamed reply until its scan passes, so a flagged reply never reaches the client. When False, stream it live and end the stream once a scan flags it. Defaults to True for 'block' and 'passthrough', and to False for 'monitor'.",
+    )
     fail_open: bool | None = Field(
         default=True,
         description="If true (default), errors contacting Gray Swan are logged and the request proceeds. If false, errors propagate and block the request.",

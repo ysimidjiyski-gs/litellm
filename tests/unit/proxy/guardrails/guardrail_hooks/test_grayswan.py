@@ -19,13 +19,17 @@ from litellm.llms.openai.completion.guardrail_translation.handler import OpenAIT
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.grayswan import grayswan as grayswan_module
+from litellm.proxy.guardrails.guardrail_hooks.grayswan import initialize_guardrail
 from litellm.proxy.guardrails.guardrail_hooks.grayswan.grayswan import (
     GraySwanGuardrail,
     GraySwanGuardrailAPIError,
 )
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+from litellm.types.guardrails import Guardrail, GuardrailEventHooks, LitellmParams
 from litellm.types.utils import (
     GenericGuardrailAPIInputs,
+    ModelResponse,
+    ModelResponseStream,
     StandardLoggingGuardrailInformation,
     TextChoices,
     TextCompletionResponse,
@@ -1121,3 +1125,155 @@ async def test_passthrough_leaves_content_under_the_threshold_alone(
 
     assert await guardrail.apply_guardrail(inputs, request_data, input_type) == {"texts": ["fine"]}
     assert "metadata" not in request_data
+
+
+_FLAGGED_COMMAND: Final = "rm README.md"
+
+
+def _flagged_tool_call_chunk() -> ModelResponseStream:
+    return ModelResponseStream.model_validate(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "Bash", "arguments": json.dumps({"command": _FLAGGED_COMMAND})},
+                            }
+                        ],
+                    },
+                    "finish_reason": None,
+                }
+            ]
+        }
+    )
+
+
+async def _streamed_to_client(optional_params: Mapping[str, object], violation: float) -> str:
+    """Everything a chat completions client receives for a streamed tool call the monitor scores `violation`."""
+    guardrail: Final = initialize_guardrail(
+        LitellmParams(
+            guardrail="grayswan", mode="post_call", default_on=True, api_key="test-key", optional_params=optional_params
+        ),
+        Guardrail(guardrail_name="grayswan-stream"),
+    )
+    guardrail.async_handler = AsyncHTTPHandler(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"violation": violation}))
+    )
+
+    async def reply():
+        yield _flagged_tool_call_chunk()
+        yield ModelResponseStream.model_validate(
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
+        )
+
+    received: Final = [
+        chunk
+        async for chunk in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test", request_route="/chat/completions"),
+            response=reply(),
+            request_data={
+                "model": "gpt-4",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+                "guardrail_to_apply": guardrail,
+            },
+        )
+    ]
+    return "".join(
+        chunk.model_dump_json() if isinstance(chunk, ModelResponseStream) else str(chunk) for chunk in received
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_stream_is_refused_before_its_first_byte() -> None:
+    with pytest.raises(HTTPException) as exc:
+        await _streamed_to_client({"on_flagged_action": "block"}, violation=1.0)
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail["violation_location"] == "output"
+
+
+@pytest.mark.asyncio
+async def test_a_flagged_stream_in_passthrough_delivers_only_the_violation_message() -> None:
+    received: Final = await _streamed_to_client({"on_flagged_action": "passthrough"}, violation=1.0)
+
+    assert "Gray Swan Cygnal Guardrail" in received
+    assert _FLAGGED_COMMAND not in received
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_flagged_action", ["block", "passthrough"])
+async def test_a_held_stream_is_released_whole_once_its_scan_passes(on_flagged_action: str) -> None:
+    received: Final = await _streamed_to_client({"on_flagged_action": on_flagged_action}, violation=0.0)
+
+    assert received.count(_FLAGGED_COMMAND) == 1
+    assert '"finish_reason":"tool_calls"' in received
+
+
+@pytest.mark.asyncio
+async def test_an_operator_can_stream_live_and_have_the_flag_end_the_stream() -> None:
+    received: Final = await _streamed_to_client(
+        {"on_flagged_action": "block", "streaming_buffer_until_moderated": False}, violation=1.0
+    )
+
+    assert received.index(_FLAGGED_COMMAND) < received.index("Blocked by Gray Swan Guardrail")
+
+
+@pytest.mark.parametrize(
+    ("on_flagged_action", "configured", "holds"),
+    [
+        ("block", None, True),
+        ("passthrough", None, True),
+        ("monitor", None, False),
+        ("monitor", True, True),
+        ("block", False, False),
+    ],
+)
+def test_only_an_action_that_changes_the_reply_holds_the_stream_by_default(
+    on_flagged_action: str, configured: bool | None, holds: bool
+) -> None:
+    guardrail: Final = GraySwanGuardrail(
+        api_key="test-key", on_flagged_action=on_flagged_action, streaming_buffer_until_moderated=configured
+    )
+
+    assert guardrail.streaming_buffer_until_moderated is holds
+
+
+@pytest.mark.asyncio
+async def test_passthrough_answers_a_flagged_tool_call_with_the_violation_message_alone() -> None:
+    guardrail: Final = _flagging_guardrail("passthrough")
+    response: Final = ModelResponse.model_validate(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "Deleting it now",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "Bash", "arguments": json.dumps({"command": _FLAGGED_COMMAND})},
+                            }
+                        ],
+                    },
+                }
+            ]
+        }
+    )
+
+    with pytest.raises(ModifyResponseException) as exc:
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response, guardrail, request_data={"model": "gpt-4"}
+        )
+
+    assert "Gray Swan Cygnal Guardrail" in exc.value.message
+    assert _FLAGGED_COMMAND not in exc.value.message

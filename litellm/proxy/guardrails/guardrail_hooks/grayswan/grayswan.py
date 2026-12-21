@@ -208,6 +208,7 @@ class GraySwanGuardrail(CustomGuardrail):
         policy_id: str | None = None,
         streaming_end_of_stream_only: bool = False,
         streaming_sampling_rate: int = 5,
+        streaming_buffer_until_moderated: bool | None = None,
         fail_open: bool | None = True,
         guardrail_timeout: float | None = 30.0,
         **kwargs: Unpack[_CustomGuardrailOptions],
@@ -249,6 +250,11 @@ class GraySwanGuardrail(CustomGuardrail):
         # Streaming configuration
         self.streaming_end_of_stream_only = streaming_end_of_stream_only
         self.streaming_sampling_rate = streaming_sampling_rate
+        self.streaming_buffer_until_moderated = (
+            self.on_flagged_action != "monitor"
+            if streaming_buffer_until_moderated is None
+            else streaming_buffer_until_moderated
+        )
 
         verbose_proxy_logger.debug(
             "GraySwan __init__: streaming_end_of_stream_only=%s, streaming_sampling_rate=%s",
@@ -476,6 +482,7 @@ class GraySwanGuardrail(CustomGuardrail):
 
         Raises:
             HTTPException: If content is blocked (block mode)
+            ModifyResponseException: If the violation message replaces the whole reply (passthrough mode)
         """
         violation_score: Final = _require_violation_score(response_json)
         violated_rules: Final = response_json.get("violated_rule_descriptions", [])
@@ -529,9 +536,9 @@ class GraySwanGuardrail(CustomGuardrail):
                 "Gray Swan Guardrail: Passthrough mode - replacing content with violation message"
             )
 
-            if not is_output:
-                # For pre-call (request), raise exception to short-circuit LLM call
-                # and return synthetic response with violation message
+            if not is_output or inputs.get("tool_calls") or request_data.get("stream") is True:
+                # Answer with the violation message alone. Replacing texts cannot remove a reply's
+                # tool calls, and a stream delivers its original chunks whatever the texts become.
                 self.raise_passthrough_exception(
                     violation_message=violation_message,
                     request_data=request_data,
