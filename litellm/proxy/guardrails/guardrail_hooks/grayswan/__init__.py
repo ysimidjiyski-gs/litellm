@@ -35,6 +35,9 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         streaming_end_of_stream_only=_get_config_value(litellm_params, optional_params, "streaming_end_of_stream_only")
         or False,
         streaming_sampling_rate=_get_config_value(litellm_params, optional_params, "streaming_sampling_rate") or 5,
+        streaming_buffer_until_moderated=_get_config_value(
+            litellm_params, optional_params, "streaming_buffer_until_moderated"
+        ),
         fail_open=_get_config_value(litellm_params, optional_params, "fail_open"),
         guardrail_timeout=_get_config_value(litellm_params, optional_params, "guardrail_timeout"),
         event_hook=litellm_params.mode,
