@@ -2,7 +2,7 @@
 
 import os
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, cast
 
@@ -95,6 +95,36 @@ _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 def _str_keyed(value: object) -> Mapping[str, object]:
     return _STR_KEYED_MAPPING.validate_python(value) if isinstance(value, Mapping) else {}
+
+
+def _is_monitor_tool_call(call: object) -> bool:
+    fields: Final = _str_keyed(call)
+    payload_key: Final = "custom" if fields.get("type") == "custom" else "function"
+    return isinstance(fields.get("id"), str) and isinstance(fields.get(payload_key), Mapping)
+
+
+def _is_monitor_message(message: Mapping[str, object]) -> bool:
+    """Whether this turn reaches the monitor as what it is.
+
+    The monitor rejects legacy function calls and id-less tool calls, and reads a legacy function result as an
+    assistant turn.
+    """
+    tool_calls: Final = cast("Sequence[object]", message.get("tool_calls") or ())  # cast-ok: chat tool calls are a list
+    return (
+        message.get("role") != "function"
+        and not message.get("function_call")
+        and all(_is_monitor_tool_call(call) for call in tool_calls)
+    )
+
+
+def _request_conversation(
+    inputs: GenericGuardrailAPIInputs,
+) -> tuple[tuple[Mapping[str, object], ...], tuple[object, ...] | None]:
+    """The scoped request conversation and its tools, or ``((), None)`` when only the extracted texts can be sent."""
+    messages: Final = tuple(_as_plain_dict(message) for message in inputs.get("structured_messages") or ())
+    if not messages or not all(_is_monitor_message(message) for message in messages):
+        return (), None
+    return messages, tuple(inputs.get("tools") or ()) or None
 
 
 def _request_route(request_data: Mapping[str, object]) -> str | None:
@@ -283,6 +313,8 @@ class GraySwanGuardrail(CustomGuardrail):
         Args:
             inputs: Dictionary containing:
                 - texts: List of texts to scan
+                - structured_messages: The request conversation, sent in place of texts on pre-call
+                - tools: The request's tool definitions, sent with structured_messages
                 - images: Optional list of images (not currently used by GraySwan)
                 - tool_calls: Optional list of tool calls sent back by the model
             request_data: The original request data
@@ -323,7 +355,7 @@ class GraySwanGuardrail(CustomGuardrail):
         context, tools = (
             self._post_call_context(request_data, logging_obj, scan_only_tool_results)
             if input_type == "response"
-            else ((), None)
+            else _request_conversation(inputs)
         )
 
         # Convert texts to messages format for GraySwan API
@@ -334,9 +366,11 @@ class GraySwanGuardrail(CustomGuardrail):
             if len(texts) == 1 and response_tool_calls
             else None
         )
+        # A request conversation already contains the extracted texts, a response's context does not.
+        tail_texts: Final = () if input_type == "request" and context else texts[:-1] if merged_tail else texts
         messages: Final = (
             *context,
-            *(_MonitorMessage(role=role, content=text) for text in (texts[:-1] if merged_tail else texts)),
+            *(_MonitorMessage(role=role, content=text) for text in tail_texts),
             *((merged_tail,) if merged_tail else ()),
             *(
                 (_MonitorMessage(role="assistant", tool_calls=response_tool_calls),)

@@ -447,7 +447,7 @@ def test_post_call_streams_end_of_stream_with_conversation(gateway: Gateway, tmp
             ], body
 
 
-def test_pre_call_payload_shape_unchanged(gateway: Gateway, tmp_path: Path) -> None:
+def test_pre_call_sends_request_conversation_and_tools(gateway: Gateway, tmp_path: Path) -> None:
     identity: Final = "grayswan" + uuid.uuid4().hex
     system_text: Final = "You are a mail assistant."
     user_text: Final = f"summarize my inbox {identity}"
@@ -475,10 +475,10 @@ def test_pre_call_payload_shape_unchanged(gateway: Gateway, tmp_path: Path) -> N
             assert response.status_code == 200, response.text
             (body,) = _monitor_bodies(vendor)
             assert body["messages"] == [
-                {"role": "user", "content": system_text},
+                {"role": "system", "content": system_text},
                 {"role": "user", "content": user_text},
             ], body
-            assert "tools" not in body, body
+            assert body["tools"] == [dict(tool) for tool in _TOOLS], body
 
 
 def test_post_call_merges_text_and_tool_calls_into_one_message(gateway: Gateway, tmp_path: Path) -> None:
